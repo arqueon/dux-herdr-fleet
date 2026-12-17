@@ -1950,6 +1950,8 @@ PluginComponent {
                                                                     - primaryRow.spacing * 3
                                                             )
                                                             elide: Text.ElideRight
+                                                            maximumLineCount: 1
+                                                            wrapMode: Text.NoWrap
                                                             text: groupBlock.isSpaceGroup
                                                                 ? (agentEntry.modelData.space_view_title || agentEntry.modelData.title)
                                                                 : (agentEntry.modelData.title || agentEntry.modelData.agent)
@@ -1961,7 +1963,7 @@ PluginComponent {
 
                                                         Row {
                                                             id: trailingMetaRow
-                                                            spacing: Theme.spacingXXS
+                                                            spacing: Theme.spacingXS
                                                             anchors.verticalCenter: parent.verticalCenter
 
                                                             StyledRect {
