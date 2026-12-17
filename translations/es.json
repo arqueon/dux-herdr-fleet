@@ -230,8 +230,8 @@
   "Clear all": {
     "Clear all": "Limpiar todo"
   },
-  "herdr-core (hc) is required": {
-    "herdr-core (hc) is required": "Se requiere herdr-core (hc)"
+  "herdr-core (hc) and herdr-app are required": {
+    "herdr-core (hc) and herdr-app are required": "Se requieren herdr-core (hc) y herdr-app"
   },
   "Dux Herdr Fleet v2.0 is built natively for Herdr Desktop App and herdr-core (`hc`). Legacy `herdr` TUI is no longer used. Install `herdr-core` (`hc`) and `herdr-app`, then re-enable this plugin.": {
     "Dux Herdr Fleet v2.0 is built natively for Herdr Desktop App and herdr-core (`hc`). Legacy `herdr` TUI is no longer used. Install `herdr-core` (`hc`) and `herdr-app`, then re-enable this plugin.": "Dux Herdr Fleet v2.0 está diseñado nativamente para Herdr Desktop App y herdr-core (`hc`). La antigua TUI `herdr` ya no se utiliza. Instala `herdr-core` (`hc`) y `herdr-app`, y vuelve a activar el plugin."

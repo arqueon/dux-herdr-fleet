@@ -75,5 +75,10 @@ QtObject {
             var widget = root.focusedRoot();
             return (widget && widget.focusUrgentFromIpc) ? widget.focusUrgentFromIpc() : "HERDR_UNAVAILABLE";
         }
+
+        function focusWindow(): string {
+            var widget = root.focusedRoot();
+            return (widget && widget.focusWindowFromIpc) ? widget.focusWindowFromIpc() : "HERDR_UNAVAILABLE";
+        }
     }
 }

@@ -1,6 +1,7 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import Quickshell.Wayland
 import qs.Common
 import qs.Widgets
 import qs.DCommon.Widgets
@@ -206,6 +207,20 @@ PluginComponent {
             return;
         try {
             var parsed = JSON.parse(trimmed);
+            if (parsed && parsed.type === "alert") {
+                if (root.isPrimaryInstance && root.notificationMode !== "off" && !root.isHerdrWindowFocused() && root.pluginDir && parsed.address) {
+                    Quickshell.execDetached([
+                        "python3",
+                        root.focusScript,
+                        "notify-agent",
+                        parsed.address || "",
+                        parsed.summary || "Dux Herdr Fleet",
+                        parsed.body || "",
+                        parsed.urgency || "normal"
+                    ]);
+                }
+                return;
+            }
             sharedFleet.set(parsed);
             if (root.autoCollapseIdle && !root.autoCollapsedIdleApplied) {
                 var t = parsed.totals || {};
@@ -367,6 +382,75 @@ PluginComponent {
         onTriggered: root.readTerminalPreview(root.expandedAddr)
     }
 
+    Timer {
+        id: herdrActivateTimer
+        property int attempts: 0
+        interval: 80
+        repeat: true
+        onTriggered: {
+            attempts += 1;
+            var found = root.activateHerdrToplevel();
+            if ((found && root.isHerdrWindowFocused()) || attempts >= 25)
+                stop();
+        }
+    }
+
+    // ── Cross-Compositor Wayland Window Focus (ToplevelManager + CompositorService) ──
+    function isHerdrToplevel(tl) {
+        if (!tl)
+            return false;
+        var appId = (tl.appId || tl.app_id || "").toLowerCase();
+        if (appId)
+            return appId === "herdr-app" || appId === "herdr" || appId === "dev.herdr.herdr" || appId.indexOf("herdr-app") >= 0;
+        var title = (tl.title || "").trim().toLowerCase();
+        return title === "herdr";
+    }
+
+    function findHerdrToplevel() {
+        var list = ToplevelManager.toplevels?.values || [];
+        var firstMatch = null;
+        for (var i = 0; i < list.length; i++) {
+            var tl = list[i];
+            if (!root.isHerdrToplevel(tl))
+                continue;
+            if (tl.activated)
+                return tl;
+            if (!firstMatch)
+                firstMatch = tl;
+        }
+        return firstMatch;
+    }
+
+    function isHerdrWindowFocused() {
+        if (root.isHerdrToplevel(ToplevelManager.activeToplevel))
+            return true;
+        if (CompositorService.isNiri && NiriService.windows) {
+            for (var i = 0; i < NiriService.windows.length; i++) {
+                var w = NiriService.windows[i];
+                if (w && w.is_focused && root.isHerdrToplevel(w))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    function activateHerdrToplevel() {
+        var tl = root.findHerdrToplevel();
+        if (!tl)
+            return false;
+        CompositorService.activateToplevel(tl);
+        return true;
+    }
+
+    function requestHerdrWindowActivation() {
+        herdrActivateTimer.attempts = 0;
+        Qt.callLater(() => {
+            root.activateHerdrToplevel();
+            if (!root.isHerdrWindowFocused())
+                herdrActivateTimer.restart();
+        });
+    }
+
     // ── Fold & Inline Triage Actions ──
     function toggleGroupFold(groupId) {
         var next = Object.assign({}, sharedFoldedGroups.value || {});
@@ -484,8 +568,10 @@ PluginComponent {
         if (!root.pluginDir)
             return;
         root.showNewDrawer = false;
-        if (mode !== "bg")
+        if (mode !== "bg") {
             root.closePopoutImmediately();
+            root.requestHerdrWindowActivation();
+        }
         Quickshell.execDetached([
             "python3",
             root.focusScript,
@@ -850,6 +936,7 @@ PluginComponent {
         if (!agent || !root.pluginDir)
             return;
         root.closePopoutImmediately();
+        root.requestHerdrWindowActivation();
         Quickshell.execDetached([
             "python3",
             root.focusScript,
@@ -865,6 +952,7 @@ PluginComponent {
         if (!subItem || !root.pluginDir)
             return;
         root.closePopoutImmediately();
+        root.requestHerdrWindowActivation();
         if (subItem.has_pane) {
             Quickshell.execDetached(["python3", root.focusScript, "agent", subItem.address || "", subItem.pane_id || ""]);
         } else {
@@ -876,6 +964,7 @@ PluginComponent {
         if (!addr || !root.pluginDir)
             return;
         root.closePopoutImmediately();
+        root.requestHerdrWindowActivation();
         Quickshell.execDetached(["python3", root.focusScript, "peek", addr]);
     }
 
@@ -883,6 +972,7 @@ PluginComponent {
         if (!addr || !root.pluginDir)
             return;
         root.closePopoutImmediately();
+        root.requestHerdrWindowActivation();
         Quickshell.execDetached(["python3", root.focusScript, "keep-pane", addr, "tab"]);
     }
 
@@ -892,6 +982,7 @@ PluginComponent {
         var ags = group.visibleAgents || group.agents || [];
         var firstAddr = ags.length > 0 ? (ags[0].address || "") : "";
         root.closePopoutImmediately();
+        root.requestHerdrWindowActivation();
         Quickshell.execDetached([
             "python3",
             root.focusScript,
@@ -906,6 +997,7 @@ PluginComponent {
         if (!root.pluginDir)
             return;
         root.closePopoutImmediately();
+        root.requestHerdrWindowActivation();
         Quickshell.execDetached(["python3", root.focusScript, "window"]);
     }
 
@@ -913,6 +1005,7 @@ PluginComponent {
         if (!root.pluginDir)
             return;
         root.closePopoutImmediately();
+        root.requestHerdrWindowActivation();
         Quickshell.execDetached(["python3", root.focusScript, "app-cmd", "settings-machines"]);
     }
 
@@ -956,9 +1049,40 @@ PluginComponent {
     function focusUrgentFromIpc() {
         if (!root.pluginDir)
             return "HERDR_UNAVAILABLE";
+        var agents = root.fleet.agents || [];
+        var target = null;
+        for (var i = 0; i < agents.length && !target; i++) {
+            if (agents[i].agent_status === "blocked")
+                target = agents[i];
+        }
+        for (var j = 0; j < agents.length && !target; j++) {
+            if (agents[j].agent_status === "done" && agents[j].unseen)
+                target = agents[j];
+        }
+        for (var k = 0; k < agents.length && !target; k++) {
+            if (agents[k].agent_status === "done")
+                target = agents[k];
+        }
+        for (var m = 0; m < agents.length && !target; m++) {
+            if (agents[m].agent_status === "working")
+                target = agents[m];
+        }
+        if (!target && agents.length > 0)
+            target = agents[0];
+        if (target) {
+            root.focusAgent(target);
+            return "HERDR_FOCUSING_URGENT";
+        }
         root.closePopoutImmediately();
+        root.requestHerdrWindowActivation();
         Quickshell.execDetached(["python3", root.focusScript, "focus-urgent"]);
         return "HERDR_FOCUSING_URGENT";
+    }
+
+    function focusWindowFromIpc() {
+        root.closePopoutImmediately();
+        root.requestHerdrWindowActivation();
+        return "HERDR_FOCUSING_WINDOW";
     }
 
     popoutWidth: Theme.smallBreakpoint
@@ -1467,57 +1591,27 @@ PluginComponent {
                             width: parent.width
                             spacing: Theme.spacingXS
 
-                            StyledRect {
+                            DTextField {
+                                id: folderInput
                                 width: Math.round((parent.width - launchConfirmBtn.width - Theme.spacingXS * 2) * 0.42)
-                                height: launchConfirmBtn.height
-                                radius: Theme.cornerRadiusSmall
-                                color: Theme.surfaceContainer
-                                border.width: folderInput.activeFocus ? Theme.outlineWidth : 0
-                                border.color: Theme.primary
-
-                                TextInput {
-                                    id: folderInput
-                                    anchors.fill: parent
-                                    anchors.leftMargin: Theme.spacingS
-                                    anchors.rightMargin: Theme.spacingS
-                                    verticalAlignment: TextInput.AlignVCenter
-                                    clip: true
-                                    text: popout.spawnFolder
-                                    color: Theme.surfaceText
-                                    font.pixelSize: Theme.fontSizeSmall
-                                    onTextChanged: popout.spawnFolder = text
-                                }
+                                fieldHeight: launchConfirmBtn.height
+                                cornerRadius: Theme.cornerRadiusSmall
+                                backgroundColor: Theme.surfaceContainer
+                                placeholderText: "~"
+                                text: popout.spawnFolder
+                                font.pixelSize: Theme.fontSizeSmall
+                                onTextEdited: popout.spawnFolder = text
                             }
 
-                            StyledRect {
+                            DTextField {
+                                id: taskInput
                                 width: parent.width - Math.round((parent.width - launchConfirmBtn.width - Theme.spacingXS * 2) * 0.42) - launchConfirmBtn.width - Theme.spacingXS * 2
-                                height: launchConfirmBtn.height
-                                radius: Theme.cornerRadiusSmall
-                                color: Theme.surfaceContainer
-                                border.width: taskInput.activeFocus ? Theme.outlineWidth : 0
-                                border.color: Theme.primary
-
-                                StyledText {
-                                    anchors.left: parent.left
-                                    anchors.leftMargin: Theme.spacingS
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    visible: taskInput.text.length === 0
-                                    text: I18n.trFor("duxHerdrFleet", "Optional name or prompt…")
-                                    color: Theme.surfaceVariantText
-                                    font.pixelSize: Theme.fontSizeSmall
-                                }
-
-                                TextInput {
-                                    id: taskInput
-                                    anchors.fill: parent
-                                    anchors.leftMargin: Theme.spacingS
-                                    anchors.rightMargin: Theme.spacingS
-                                    verticalAlignment: TextInput.AlignVCenter
-                                    clip: true
-                                    color: Theme.surfaceText
-                                    font.pixelSize: Theme.fontSizeSmall
-                                    onAccepted: launchConfirmMouse.triggerLaunch()
-                                }
+                                fieldHeight: launchConfirmBtn.height
+                                cornerRadius: Theme.cornerRadiusSmall
+                                backgroundColor: Theme.surfaceContainer
+                                placeholderText: I18n.trFor("duxHerdrFleet", "Optional name or prompt…")
+                                font.pixelSize: Theme.fontSizeSmall
+                                onAccepted: launchConfirmMouse.triggerLaunch()
                             }
 
                             StyledRect {
@@ -2226,37 +2320,17 @@ PluginComponent {
                                                         width: parent.width
                                                         spacing: Theme.spacingXS
 
-                                                        StyledRect {
+                                                        DTextField {
+                                                            id: replyInput
                                                             width: parent.width - replySendBtn.width - Theme.spacingXS
-                                                            height: replySendBtn.height
-                                                            radius: Theme.cornerRadiusSmall
-                                                            color: Theme.surface
-                                                            border.width: replyInput.activeFocus ? Theme.outlineWidth : 0
-                                                            border.color: Theme.primary
-
-                                                            StyledText {
-                                                                anchors.left: parent.left
-                                                                anchors.leftMargin: Theme.spacingS
-                                                                anchors.verticalCenter: parent.verticalCenter
-                                                                visible: replyInput.text.length === 0
-                                                                text: agentEntry.isBlocked
-                                                                    ? I18n.trFor("duxHerdrFleet", "Answer blocked prompt (Enter sends)…")
-                                                                    : I18n.trFor("duxHerdrFleet", "Send reply or instruction…")
-                                                                color: Theme.surfaceVariantText
-                                                                font.pixelSize: Theme.fontSizeSmall
-                                                            }
-
-                                                            TextInput {
-                                                                id: replyInput
-                                                                anchors.fill: parent
-                                                                anchors.leftMargin: Theme.spacingS
-                                                                anchors.rightMargin: Theme.spacingS
-                                                                verticalAlignment: TextInput.AlignVCenter
-                                                                clip: true
-                                                                color: Theme.surfaceText
-                                                                font.pixelSize: Theme.fontSizeSmall
-                                                                onAccepted: replySendMouse.submitReply()
-                                                            }
+                                                            fieldHeight: replySendBtn.height
+                                                            cornerRadius: Theme.cornerRadiusSmall
+                                                            backgroundColor: Theme.surface
+                                                            placeholderText: agentEntry.isBlocked
+                                                                ? I18n.trFor("duxHerdrFleet", "Answer blocked prompt (Enter sends)…")
+                                                                : I18n.trFor("duxHerdrFleet", "Send reply or instruction…")
+                                                            font.pixelSize: Theme.fontSizeSmall
+                                                            onAccepted: replySendMouse.submitReply()
                                                         }
 
                                                         StyledRect {

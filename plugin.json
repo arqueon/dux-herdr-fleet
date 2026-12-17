@@ -2,8 +2,8 @@
   "$schema": "https://github.com/duxlabs-dev/dux-shell/raw/refs/heads/master/quickshell/PLUGINS/plugin-schema.json",
   "id": "duxHerdrFleet",
   "name": "Dux Herdr Fleet",
-  "description": "Real-time multi-machine agent fleet monitor and quick triage controller for Herdr Desktop App (herdr-app) and herdr-core (hc). Streams live events via hc events, mirrors Herdr's Agents priority view (Pinned, Needs you, Done, Working, Idle) with nested sub-agents and per-state bar counters, and offers inline terminal preview (hc read), quick replies (hc send), pin/peek/interrupt, quick agent launch, Control Center integration, and clickable desktop alerts.",
-  "version": "2.0.1",
+  "description": "Multi-machine agent fleet monitor and inline triage popup for Herdr Desktop App (herdr-app) and herdr-core (hc), with per-state counts and alerts.",
+  "version": "2.0.2",
   "license": "MIT",
   "author": "arqueon",
   "repo": "https://github.com/arqueon/dux-herdr-fleet",
@@ -26,6 +26,7 @@
   ],
   "dependencies": [
     "hc",
+    "herdr-app",
     "python3"
   ],
   "compositors": [

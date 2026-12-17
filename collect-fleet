@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -277,63 +278,166 @@ def fetch_events_snapshot(timeout: float = 3.0) -> dict[str, dict[str, Any]] | N
                     pass
 
 
-def is_herdr_app_focused() -> bool:
-    """Return True if Herdr Desktop App currently holds compositor window focus."""
-    # 1. Niri
-    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    niri_sock = os.environ.get("NIRI_SOCKET", "")
-    if not niri_sock or not os.path.exists(niri_sock):
+class RuntimeCache:
+    """Caches machine/server metadata and herdr-app layout across watch-loop events.
+
+    Prevents spawning subprocesses on idle ticks, heartbeats, or routine OSC 7501
+    progress/title updates, and skips `herdr-app` completely when its socket or
+    binary is absent.
+    """
+
+    MACHINE_TTL_S = 300.0
+
+    def __init__(self, home: str) -> None:
+        self.app_home = os.environ.get("HERDR_APP_HOME") or os.path.join(home, ".config", "herdr-app")
+        self.sock_path = os.path.join(self.app_home, "herdr-app.sock")
+        self.view_path = os.path.join(self.app_home, "view.json")
+        self.shared_path = os.path.join(self.app_home, "shared.json")
+        self.window_path = os.path.join(self.app_home, "window.json")
+
+        self.server_status: dict[str, Any] | None = None
+        self.machines_resp: dict[str, Any] | None = None
+        self.machines_fetched_at: float = 0.0
+        self.known_machine_prefixes: set[str] = {"local"}
+
+        self.view_json: dict[str, Any] = {}
+        self.shared_json: dict[str, Any] = {}
+        self._file_sigs: dict[str, tuple[int, int, int] | None] = {}
+        self._initialized_disk: bool = False
+
+        self.app_ls: dict[str, Any] | None = None
+        self.app_status: dict[str, Any] | None = None
+        self.app_dirty: bool = True
+        self._dead_sock_sig: tuple[int, int, int] | None = None
+        self._herdr_bin: str | None = None
+        self._herdr_bin_checked_at: float = 0.0
+
+    @staticmethod
+    def _stat_sig(path: str) -> tuple[int, int, int] | None:
         try:
-            socks = sorted(
-                (os.path.join(xdg_runtime, f) for f in os.listdir(xdg_runtime) if f.startswith("niri") and f.endswith(".sock")),
-                key=lambda p: os.path.getmtime(p),
-                reverse=True,
-            )
-            if socks:
-                niri_sock = socks[0]
-        except Exception:
-            niri_sock = ""
-    if niri_sock:
-        env = dict(os.environ, NIRI_SOCKET=niri_sock)
-        try:
-            res = subprocess.run(
-                ["niri", "msg", "-j", "focused-window"],
-                capture_output=True,
-                text=True,
-                timeout=0.8,
-                env=env,
-                check=False,
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                fw = json.loads(res.stdout)
-                if isinstance(fw, dict):
-                    app_id = str(fw.get("app_id") or "").lower()
-                    title = str(fw.get("title") or "").lower()
-                    return "herdr-app" in app_id or app_id == "herdr" or title == "herdr"
-        except Exception:
-            pass
+            st = os.stat(path)
+            return (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            return None
 
-    # 2. Hyprland
-    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
-        fw = run_json_cmd(["hyprctl", "activewindow", "-j"], timeout=0.8)
-        if isinstance(fw, dict):
-            cls = str(fw.get("class") or fw.get("initialClass") or "").lower()
-            return "herdr-app" in cls or cls == "herdr"
+    def _has_herdr_binary(self, now: float) -> bool:
+        if self._herdr_bin is None and (self._herdr_bin_checked_at == 0.0 or (now - self._herdr_bin_checked_at) >= 60.0):
+            self._herdr_bin = shutil.which("herdr-app")
+            self._herdr_bin_checked_at = now
+        return bool(self._herdr_bin)
 
-    # 3. Sway
-    if os.environ.get("SWAYSOCK"):
-        tree = run_json_cmd(["swaymsg", "-t", "get_tree"], timeout=0.8)
-        if isinstance(tree, dict):
-            stack = [tree]
-            while stack:
-                node = stack.pop()
-                if node.get("focused"):
-                    app_id = str(node.get("app_id") or "").lower()
-                    return "herdr-app" in app_id or app_id == "herdr"
-                stack.extend(node.get("nodes") or [])
-                stack.extend(node.get("floating_nodes") or [])
+    def sync_disk_files(self) -> bool:
+        changed = False
+        first = not self._initialized_disk
+        self._initialized_disk = True
 
-    return False
+        for path in (self.view_path, self.shared_path, self.window_path, self.sock_path):
+            sig = self._stat_sig(path)
+            if first or sig != self._file_sigs.get(path):
+                self._file_sigs[path] = sig
+                changed = True
+                if path == self.view_path:
+                    self.view_json = read_json_file(self.view_path) or {}
+                elif path == self.shared_path:
+                    self.shared_json = read_json_file(self.shared_path) or {}
+                elif path == self.sock_path and sig is None:
+                    self.app_ls = None
+                    self.app_status = None
+                    self._dead_sock_sig = None
+
+        if changed:
+            self.app_dirty = True
+        return changed
+
+    def invalidate_stream(self) -> None:
+        self.server_status = None
+        self.machines_fetched_at = 0.0
+        self.app_dirty = True
+
+    def mark_app_dirty(self) -> None:
+        self.app_dirty = True
+
+    def fetch_context(
+        self,
+        terminals_by_addr: dict[str, dict[str, Any]],
+    ) -> tuple[dict[str, Any], dict[str, Any], Any, Any, Any, Any]:
+        self.sync_disk_files()
+        now = time.monotonic()
+
+        unknown_prefix = any(
+            "/" in addr and addr.split("/", 1)[0] not in self.known_machine_prefixes
+            for addr in terminals_by_addr
+        )
+        need_server = self.server_status is None
+        need_machines = (
+            self.machines_resp is None
+            or unknown_prefix
+            or (now - self.machines_fetched_at) >= self.MACHINE_TTL_S
+        )
+
+        sock_sig = self._file_sigs.get(self.sock_path)
+        if sock_sig is None or sock_sig == self._dead_sock_sig or not self._has_herdr_binary(now):
+            if sock_sig is None or not self._has_herdr_binary(now):
+                self.app_ls = None
+                self.app_status = None
+            self.app_dirty = False
+            need_app = False
+        else:
+            need_app = self.app_dirty
+
+        if need_app or need_machines or need_server:
+            tasks: dict[str, concurrent.futures.Future[Any]] = {}
+            max_w = (2 if need_app else 0) + (1 if need_machines else 0) + (1 if need_server else 0)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_w)) as pool:
+                if need_app:
+                    tasks["app_ls"] = pool.submit(run_json_cmd, ["herdr-app", "ls"], 1.2)
+                    tasks["app_st"] = pool.submit(run_json_cmd, ["herdr-app", "status"], 1.0)
+                if need_machines:
+                    tasks["machines"] = pool.submit(run_json_cmd, ["hc", "machine", "ls", "--json"], 1.5)
+                if need_server:
+                    tasks["srv"] = pool.submit(run_json_cmd, ["hc", "server", "status", "--json"], 1.0)
+
+                if need_app:
+                    ls_res = tasks["app_ls"].result()
+                    st_res = tasks["app_st"].result()
+                    self.app_dirty = False
+                    if isinstance(ls_res, dict) and isinstance(ls_res.get("spaces"), list):
+                        self.app_ls = ls_res
+                        self.app_status = st_res if isinstance(st_res, dict) else {}
+                        self._dead_sock_sig = None
+                    else:
+                        self.app_ls = None
+                        self.app_status = None
+                        self._dead_sock_sig = sock_sig
+
+                if need_machines:
+                    m_res = tasks["machines"].result()
+                    if isinstance(m_res, dict):
+                        self.machines_resp = m_res
+                    elif self.machines_resp is None:
+                        self.machines_resp = {}
+                    self.machines_fetched_at = now
+                    raw_m = (self.machines_resp or {}).get("machines")
+                    if isinstance(raw_m, list):
+                        for item in raw_m:
+                            if isinstance(item, dict) and item.get("name"):
+                                self.known_machine_prefixes.add(str(item["name"]))
+                    for addr in terminals_by_addr:
+                        if "/" in addr:
+                            self.known_machine_prefixes.add(addr.split("/", 1)[0])
+
+                if need_server:
+                    s_res = tasks["srv"].result()
+                    self.server_status = s_res if isinstance(s_res, dict) else {}
+
+        return (
+            self.view_json,
+            self.shared_json,
+            self.app_ls,
+            self.app_status,
+            self.machines_resp,
+            self.server_status,
+        )
 
 
 def flatten_msg(raw_msg: str | None, max_len: int = 135) -> str:
@@ -430,25 +534,14 @@ def build_fleet_payload(
     tracker: dict[str, dict[str, Any]],
     include_empty_spaces: bool = False,
     include_settled: bool = False,
+    runtime_cache: RuntimeCache | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Combine live/finished hc terminals with herdr-app window layout & machines."""
     now_ms = int(time.time() * 1000)
     hostname = socket.gethostname()
 
-    app_home = os.environ.get("HERDR_APP_HOME") or os.path.join(home, ".config", "herdr-app")
-    view_json = read_json_file(os.path.join(app_home, "view.json")) or {}
-    shared_json = read_json_file(os.path.join(app_home, "shared.json")) or {}
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        f_app_ls = pool.submit(run_json_cmd, ["herdr-app", "ls"], 1.2)
-        f_app_st = pool.submit(run_json_cmd, ["herdr-app", "status"], 1.0)
-        f_machines = pool.submit(run_json_cmd, ["hc", "machine", "ls", "--json"], 1.5)
-        f_srv = pool.submit(run_json_cmd, ["hc", "server", "status", "--json"], 1.0)
-
-        app_ls = f_app_ls.result()
-        app_status = f_app_st.result()
-        machines_resp = f_machines.result()
-        server_status = f_srv.result()
+    cache = runtime_cache or RuntimeCache(home)
+    view_json, shared_json, app_ls, app_status, machines_resp, server_status = cache.fetch_context(terminals_by_addr)
 
     app_running = isinstance(app_ls, dict) and isinstance(app_ls.get("spaces"), list)
     focused_pane_id = str((app_status or {}).get("focused_pane") or "")
@@ -1258,19 +1351,19 @@ def build_fleet_payload(
     return payload, tracker_dirty
 
 
-def maybe_emit_notification(
-    script_dir: str,
+def build_transition_alert(
     addr: str,
     prev_state: str,
     new_term: dict[str, Any],
     notify_mode: str,
-) -> None:
+) -> dict[str, str] | None:
+    """Build an alert event on state transitions; QML suppresses it when herdr-app is focused."""
     if notify_mode == "off":
-        return
+        return None
     pinfo = parse_terminal_status(new_term)
     new_state = pinfo["raw_state"]
     if new_state == prev_state:
-        return
+        return None
 
     should_notify = False
     urgency = "normal"
@@ -1283,8 +1376,8 @@ def maybe_emit_notification(
         if not new_term.get("parent") or labels.get("herdr.space"):
             should_notify = True
 
-    if not should_notify or is_herdr_app_focused():
-        return
+    if not should_notify:
+        return None
 
     labels = new_term.get("labels") or {}
     where = str(labels.get("where") or "").strip()
@@ -1303,20 +1396,16 @@ def maybe_emit_notification(
     msg = pinfo["msg"] or clean_agent_title(str(new_term.get("title") or ""))
     body = f"{loc} — {msg}" if msg else loc
 
-    focus_script = os.path.join(script_dir, "focus-target")
-    if os.path.isfile(focus_script):
-        try:
-            subprocess.Popen(
-                [focus_script, "notify-agent", addr, summary, body, urgency],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        except Exception:
-            pass
+    return {
+        "type": "alert",
+        "address": addr,
+        "summary": summary,
+        "body": body,
+        "urgency": urgency,
+    }
 
 
-def watch_loop(args: argparse.Namespace, home: str, tracker_path: str, script_dir: str) -> int:
+def watch_loop(args: argparse.Namespace, home: str, tracker_path: str) -> int:
     stop_requested = False
 
     def handle_sig(_signum: int, _frame: Any) -> None:
@@ -1327,6 +1416,7 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str, script_di
     signal.signal(signal.SIGINT, handle_sig)
 
     tracker = load_state_tracker(tracker_path)
+    runtime_cache = RuntimeCache(home)
     last_hash = ""
     backoff = 1.0
 
@@ -1359,6 +1449,7 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str, script_di
                         prev_states[addr] = parse_terminal_status(item)["raw_state"]
 
             backoff = 1.0
+            runtime_cache.invalidate_stream()
 
             def emit_if_changed(force: bool = False) -> None:
                 nonlocal last_hash
@@ -1368,6 +1459,7 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str, script_di
                     tracker=tracker,
                     include_empty_spaces=args.include_empty,
                     include_settled=args.include_settled,
+                    runtime_cache=runtime_cache,
                 )
                 if dirty:
                     save_state_tracker(tracker_path, tracker)
@@ -1382,14 +1474,14 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str, script_di
 
             dirty_pending = False
             next_flush_at = 0.0
-            last_periodic_check = time.monotonic()
+            last_disk_check = time.monotonic()
 
             while not stop_requested:
                 now = time.monotonic()
                 if dirty_pending:
                     wait_s = max(0.0, next_flush_at - now)
                 else:
-                    wait_s = 3.0
+                    wait_s = 10.0
 
                 rlist, _, _ = select.select([proc.stdout], [], [], wait_s)
                 if rlist:
@@ -1399,6 +1491,9 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str, script_di
                     msg = json.loads(line)
                     method = msg.get("method")
                     params = msg.get("params") or {}
+
+                    if method == "heartbeat":
+                        continue
 
                     if method == "missed" or ("terminals" in msg and "method" not in msg):
                         raw_list = params.get("terminals") if method == "missed" else msg.get("terminals")
@@ -1410,6 +1505,7 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str, script_di
                                 terminals_by_addr[addr] = item
                                 if item.get("state") == "live":
                                     prev_states[addr] = parse_terminal_status(item)["raw_state"]
+                        runtime_cache.invalidate_stream()
                         dirty_pending = True
                         next_flush_at = time.monotonic() + 0.08
                     elif method == "event":
@@ -1421,9 +1517,11 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str, script_di
                         if etype == "created" and isinstance(edata, dict):
                             terminals_by_addr[addr] = edata
                             prev_states[addr] = parse_terminal_status(edata)["raw_state"]
+                            runtime_cache.mark_app_dirty()
                         elif etype == "removed":
                             terminals_by_addr.pop(addr, None)
                             prev_states.pop(addr, None)
+                            runtime_cache.mark_app_dirty()
                         else:
                             cur_t = terminals_by_addr.get(addr)
                             if cur_t is None:
@@ -1431,8 +1529,11 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str, script_di
                                 if isinstance(fetched, dict) and fetched.get("address"):
                                     cur_t = fetched
                                     terminals_by_addr[addr] = cur_t
+                                    runtime_cache.mark_app_dirty()
                             if cur_t is not None and isinstance(edata, dict):
                                 old_st = prev_states.get(addr, parse_terminal_status(cur_t)["raw_state"])
+                                if "labels" in edata or "parent" in edata:
+                                    runtime_cache.mark_app_dirty()
                                 if etype == "status" and "status" not in edata and "state" in edata:
                                     cur_t["status"] = edata
                                     cur_t["status_ms"] = int(time.time() * 1000)
@@ -1443,29 +1544,34 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str, script_di
                                 if etype == "finished":
                                     cur_t["state"] = "finished"
                                     prev_states.pop(addr, None)
+                                    runtime_cache.mark_app_dirty()
                                 elif etype == "restarted":
                                     cur_t["state"] = "live"
+                                    runtime_cache.mark_app_dirty()
                                 if cur_t.get("state") == "live":
                                     new_st = parse_terminal_status(cur_t)["raw_state"]
                                     prev_states[addr] = new_st
+                                    if old_st != new_st and ("done" in (old_st, new_st)):
+                                        runtime_cache.mark_app_dirty()
                                     if etype == "status":
-                                        maybe_emit_notification(script_dir, addr, old_st, cur_t, args.notify_mode)
+                                        alert_msg = build_transition_alert(addr, old_st, cur_t, args.notify_mode)
+                                        if alert_msg is not None:
+                                            sys.stdout.write(json.dumps(alert_msg, ensure_ascii=False, separators=(",", ":")) + "\n")
+                                            sys.stdout.flush()
                         dirty_pending = True
                         if next_flush_at <= time.monotonic():
                             next_flush_at = time.monotonic() + 0.12
-                    elif method == "heartbeat":
-                        dirty_pending = True
-                        next_flush_at = time.monotonic()
 
                 now = time.monotonic()
                 if dirty_pending and now >= next_flush_at:
                     dirty_pending = False
-                    last_periodic_check = now
+                    last_disk_check = now
                     emit_if_changed(force=False)
-                elif not dirty_pending and (now - last_periodic_check) >= 4.0:
-                    # Catch pure window focus/tab/space changes in herdr-app (4 ms local socket check)
-                    last_periodic_check = now
-                    emit_if_changed(force=False)
+                elif not dirty_pending and (now - last_disk_check) >= 10.0:
+                    # Zero-subprocess stat() check for herdr-app view.json / shared.json / socket changes
+                    last_disk_check = now
+                    if runtime_cache.sync_disk_files():
+                        emit_if_changed(force=False)
 
         except Exception:
             if not stop_requested:
@@ -1546,10 +1652,9 @@ def main() -> int:
     home = os.environ.get("HOME") or os.path.expanduser("~")
     state_dir = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state"), "dux-herdr-fleet")
     tracker_path = os.path.join(state_dir, "state-tracker.json")
-    script_dir = os.path.dirname(os.path.abspath(__file__))
 
     if args.watch:
-        return watch_loop(args, home, tracker_path, script_dir)
+        return watch_loop(args, home, tracker_path)
 
     terms = fetch_events_snapshot(timeout=3.5)
     if terms is None:

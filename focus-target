@@ -69,33 +69,6 @@ def ensure_runtime_env() -> None:
         except Exception:
             pass
 
-    niri_sock = os.environ.get("NIRI_SOCKET", "")
-    if not niri_sock or not os.path.exists(niri_sock):
-        try:
-            socks = sorted(
-                (
-                    os.path.join(xdg_runtime, f)
-                    for f in os.listdir(xdg_runtime)
-                    if f.startswith("niri") and f.endswith(".sock")
-                ),
-                key=lambda p: os.path.getmtime(p),
-                reverse=True,
-            )
-            for cand in socks:
-                probe_env = dict(os.environ, NIRI_SOCKET=cand)
-                r = subprocess.run(
-                    ["niri", "msg", "-j", "version"],
-                    capture_output=True,
-                    timeout=0.6,
-                    env=probe_env,
-                    check=False,
-                )
-                if r.returncode == 0:
-                    os.environ["NIRI_SOCKET"] = cand
-                    break
-        except Exception:
-            pass
-
 
 def run_cmd(cmd: list[str], timeout: float = 4.0) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -107,8 +80,14 @@ def run_cmd(cmd: list[str], timeout: float = 4.0) -> subprocess.CompletedProcess
     )
 
 
+def herdr_app_sock_path() -> str:
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    app_home = os.environ.get("HERDR_APP_HOME") or os.path.join(home, ".config", "herdr-app")
+    return os.path.join(app_home, "herdr-app.sock")
+
+
 def herdr_app_is_open() -> bool:
-    if not shutil.which("herdr-app"):
+    if not shutil.which("herdr-app") or not os.path.exists(herdr_app_sock_path()):
         return False
     try:
         r = run_cmd(["herdr-app", "status"], timeout=1.2)
@@ -160,61 +139,14 @@ def herdr_do(command: str, args_obj: dict[str, Any] | None = None, timeout: floa
 
 
 def focus_compositor_herdr_window() -> bool:
-    """Focus the `herdr-app` window in Niri (layer-shell aware), Hyprland, or Sway."""
-    # 1. Niri
-    if os.environ.get("NIRI_SOCKET") and shutil.which("niri"):
-        try:
-            r = run_cmd(["niri", "msg", "-j", "windows"], timeout=1.0)
-            if r.returncode == 0 and r.stdout.strip():
-                windows = json.loads(r.stdout)
-                win_id = None
-                for w in windows or []:
-                    if not isinstance(w, dict):
-                        continue
-                    app_id = str(w.get("app_id") or "").lower()
-                    title = str(w.get("title") or "").lower()
-                    if app_id == "herdr-app" or "herdr-app" in app_id or title == "herdr":
-                        win_id = str(w.get("id"))
-                        break
-                if win_id:
-                    for _ in range(28):
-                        blocking = False
-                        lr = run_cmd(["niri", "msg", "-j", "layers"], timeout=0.8)
-                        if lr.returncode == 0 and lr.stdout.strip():
-                            for layer in json.loads(lr.stdout) or []:
-                                ki = str(layer.get("keyboard_interactivity") or "none").lower()
-                                ns = str(layer.get("namespace") or "")
-                                if ki == "exclusive" or (ns.startswith("dms:") and ki != "none"):
-                                    blocking = True
-                                    break
-                        run_cmd(["niri", "msg", "action", "focus-window", "--id", win_id], timeout=0.8)
-                        fr = run_cmd(["niri", "msg", "-j", "focused-window"], timeout=0.8)
-                        if fr.returncode == 0 and fr.stdout.strip():
-                            fw = json.loads(fr.stdout)
-                            if isinstance(fw, dict) and str(fw.get("id")) == win_id and not blocking:
-                                return True
-                        time.sleep(0.025)
-                    return True
-        except Exception:
-            pass
-
-    # 2. Hyprland
-    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
-        try:
-            r = run_cmd(["hyprctl", "dispatch", "focuswindow", "class:^(herdr-app)$"], timeout=1.0)
-            return r.returncode == 0
-        except Exception:
-            pass
-
-    # 3. Sway / i3
-    if os.environ.get("SWAYSOCK") and shutil.which("swaymsg"):
-        try:
-            r = run_cmd(["swaymsg", '[app_id="herdr-app"] focus'], timeout=1.0)
-            return r.returncode == 0
-        except Exception:
-            pass
-
-    return False
+    """Ask DMS to activate the `herdr-app` Wayland toplevel via CompositorService."""
+    if not shutil.which("dms"):
+        return False
+    try:
+        r = run_cmd(["dms", "ipc", "call", "duxHerdrFleet", "focusWindow"], timeout=1.5)
+        return r.returncode == 0
+    except Exception:
+        return False
 
 
 def cmd_focus_agent(addr: str, pane_id: str = "", space_id: str = "", tab_id: str = "") -> int:
