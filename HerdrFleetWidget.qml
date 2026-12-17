@@ -12,207 +12,762 @@ PluginComponent {
     id: root
     property var popoutService: null
 
-    readonly property bool includeRemoteMachines: pluginData.includeRemoteMachines ?? true
-    readonly property bool includeHerdrCore: pluginData.includeHerdrCore ?? false
+    readonly property string rawPillMode: pluginData.pillDisplayMode || "byState"
+    readonly property string pillDisplayMode: {
+        if (rawPillMode === "breakdown")
+            return "byState";
+        if (rawPillMode === "activeOnly")
+            return "activeStates";
+        return rawPillMode;
+    }
+    readonly property string defaultSortMode: pluginData.defaultSortMode || "priority"
+    readonly property bool autoCollapseIdle: pluginData.autoCollapseIdle ?? false
+    readonly property string notificationMode: pluginData.notificationMode || "blocked"
     readonly property bool includeEmptySpaces: pluginData.includeEmptySpaces ?? false
-    // How focus-target switches the herdr TUI client to another machine (no herdr API exists):
-    // kitty (default) = kitty remote control, verified on screen; auto = kitty, else a Wayland
-    // virtual keyboard (opt-in); keyboard = virtual keyboard only; off = never send keys.
-    readonly property string endpointSwitchMode: pluginData.endpointSwitchMode || "kitty"
-    readonly property bool interceptNotifications: pluginData.interceptNotifications ?? true
-    readonly property string pillDisplayMode: pluginData.pillDisplayMode || "breakdown"
-    readonly property int baseIntervalMs: Math.max(10, (pluginData.refreshInterval || 15)) * 1000
-    // Remote SSH machines are also polled in the background at this slower cadence so the
-    // bar pill notices a blocked agent on another machine. 0 = only while the popout is open.
-    readonly property int remoteIntervalMs: Math.max(0, (pluginData.remoteRefreshInterval ?? 60)) * 1000
-    readonly property int maxIntervalMs: 120000
-    readonly property int maxBackoffSteps: 3
+    readonly property bool includeSettledTabs: pluginData.includeSettledTabs ?? false
 
     readonly property string pluginDir: PluginService.getPluginPath("duxHerdrFleet")
     readonly property string collectorScript: pluginDir + "/collect-fleet"
     readonly property string focusScript: pluginDir + "/focus-target"
+    readonly property string herdrIconPath: pluginDir + "/assets/herdr-ram.svg"
 
+    readonly property bool isPrimaryInstance: {
+        var roots = Local.HerdrFleetController.liveRoots || [];
+        return roots.length > 0 && roots[0] === root;
+    }
+
+    // ── Cross-Monitor Shared Reactive State (Hot-Reload Safe) ──
     PluginGlobalVar {
         id: sharedFleet
-        varName: "fleetData"
+        varName: "v2FleetData"
         defaultValue: ({
             ok: false,
-            totals: { machines_total: 0, machines_reachable: 0, workspaces: 0, agents: 0, blocked: 0, working: 0, idle: 0, done: 0 },
+            app_running: false,
+            core_version: "",
+            herdr_sort: "priority",
+            totals: {
+                machines_total: 0,
+                machines_reachable: 0,
+                machines_needs_login: 0,
+                spaces: 0,
+                agents: 0,
+                blocked: 0,
+                done: 0,
+                unseen_done: 0,
+                working: 0,
+                idle: 0,
+                pinned: 0,
+                headless: 0,
+                finished: 0,
+                finished_failed: 0
+            },
             machines: [],
-            agents: []
+            priority_groups: [],
+            space_groups: [],
+            agents: [],
+            headless: [],
+            finished: [],
+            launch: {
+                machines: ["local"],
+                agents: [],
+                recent_folders: ["~"]
+            }
         })
     }
     PluginGlobalVar {
-        id: sharedFailures
-        varName: "consecutiveFailures"
-        defaultValue: 0
-    }
-    PluginGlobalVar {
-        id: sharedLastPoll
-        varName: "lastPollMs"
-        defaultValue: 0
-    }
-    PluginGlobalVar {
-        id: sharedLastRemotePoll
-        varName: "lastRemotePollMs"
-        defaultValue: 0
-    }
-    PluginGlobalVar {
-        id: sharedSelectedMachine
-        varName: "selectedMachine"
-        defaultValue: "all"
-    }
-    PluginGlobalVar {
-        id: sharedRefreshing
-        varName: "isRefreshing"
+        id: sharedStreamLive
+        varName: "v2StreamLive"
         defaultValue: false
     }
     PluginGlobalVar {
-        id: sharedSearchQuery
-        varName: "searchQuery"
+        id: sharedRefreshing
+        varName: "v2IsRefreshing"
+        defaultValue: false
+    }
+    PluginGlobalVar {
+        id: sharedSortMode
+        varName: "v2SortMode"
         defaultValue: ""
     }
     PluginGlobalVar {
-        id: sharedSelectedStatus
-        varName: "selectedStatus"
+        id: sharedSelectedMachine
+        varName: "v2SelectedMachine"
         defaultValue: "all"
     }
     PluginGlobalVar {
-        id: sharedInterceptedNotifs
-        varName: "interceptedNotifs"
+        id: sharedSelectedStatus
+        varName: "v2SelectedStatus"
+        defaultValue: "all"
+    }
+    PluginGlobalVar {
+        id: sharedSearchQuery
+        varName: "v2SearchQuery"
+        defaultValue: ""
+    }
+    PluginGlobalVar {
+        id: sharedFoldedGroups
+        varName: "v2FoldedGroups"
+        defaultValue: ({})
+    }
+    PluginGlobalVar {
+        id: sharedFoldedParents
+        varName: "v2FoldedParents"
         defaultValue: ({})
     }
 
-    readonly property var fleet: sharedFleet.value || ({ totals: {}, machines: [], agents: [] })
-    readonly property var totals: fleet.totals || ({ machines_total: 0, machines_reachable: 0, workspaces: 0, agents: 0, blocked: 0, working: 0, idle: 0, done: 0 })
+    readonly property var fleet: sharedFleet.value || ({ totals: {}, machines: [], priority_groups: [], space_groups: [], agents: [], headless: [], finished: [], launch: {} })
+    readonly property var totals: fleet.totals || ({
+        machines_total: 0,
+        machines_reachable: 0,
+        machines_needs_login: 0,
+        spaces: 0,
+        agents: 0,
+        blocked: 0,
+        done: 0,
+        unseen_done: 0,
+        working: 0,
+        idle: 0,
+        pinned: 0,
+        headless: 0,
+        finished: 0,
+        finished_failed: 0
+    })
     readonly property var machines: fleet.machines || []
-    readonly property var agents: fleet.agents || []
     readonly property string selectedMachine: sharedSelectedMachine.value || "all"
     readonly property string selectedStatus: sharedSelectedStatus.value || "all"
     readonly property string searchQuery: (sharedSearchQuery.value || "").trim().toLowerCase()
-    readonly property bool hasActiveFilter: searchQuery.length > 0 || selectedStatus !== "all"
-    readonly property int currentIntervalMs: Math.min(baseIntervalMs * Math.pow(2, sharedFailures.value), maxIntervalMs)
+    readonly property string sortMode: sharedSortMode.value || defaultSortMode
+    readonly property bool hasActiveFilter: searchQuery.length > 0 || selectedStatus !== "all" || selectedMachine !== "all"
 
+    // Per-instance popout UI & inline triage state
     property var fleetPopout: null
     property bool fleetOpenRequested: false
     property real fleetOpenRequestedAt: 0
-    property bool lastPollIncludedRemote: false
-    property bool pendingRemoteRefresh: false
+    property bool autoCollapsedIdleApplied: false
+    property string expandedAddr: ""
+    property string previewText: ""
+    property bool previewLoading: false
+    property string triageStatusMsg: ""
+    property bool triageSending: false
+    property string confirmKillAddr: ""
+    property bool showNewDrawer: false
+    property bool showHeadlessSection: false
+    property bool showFinishedSection: false
 
-    Component.onCompleted: Local.HerdrFleetController.registerRoot(root)
-    Component.onDestruction: Local.HerdrFleetController.unregisterRoot(root)
+    Component.onCompleted: {
+        Local.HerdrFleetController.registerRoot(root);
+        Qt.callLater(root.ensureStreamRunning);
+    }
+    Component.onDestruction: {
+        watchProc.running = false;
+        Local.HerdrFleetController.unregisterRoot(root);
+    }
+
+    onIsPrimaryInstanceChanged: Qt.callLater(root.ensureStreamRunning)
+    onNotificationModeChanged: root.restartStream()
+    onIncludeEmptySpacesChanged: root.restartStream()
+    onIncludeSettledTabsChanged: root.restartStream()
 
     pillRightClickAction: () => root.refreshNow()
 
-    onIncludeRemoteMachinesChanged: root.refreshNow()
-    onIncludeHerdrCoreChanged: root.refreshNow()
-    onIncludeEmptySpacesChanged: root.refreshNow()
-
-    function toggleHcQuick() {
-        var nextVal = !root.includeHerdrCore;
-        if (typeof PluginService !== "undefined" && PluginService.savePluginData) {
-            PluginService.savePluginData("duxHerdrFleet", "includeHerdrCore", nextVal);
+    // ── Background Real-Time Stream (`hc events --json`) on Primary Instance ──
+    function ensureStreamRunning() {
+        if (!root.isPrimaryInstance || !root.pluginId || !root.pluginDir) {
+            if (watchProc.running && !root.isPrimaryInstance)
+                watchProc.running = false;
+            return;
         }
+        if (!watchProc.running) {
+            watchProc.command = [
+                "python3",
+                root.collectorScript,
+                "--watch",
+                "--notify-mode", root.notificationMode,
+                "--include-empty-spaces", root.includeEmptySpaces ? "1" : "0",
+                "--include-settled", root.includeSettledTabs ? "1" : "0"
+            ];
+            watchProc.running = true;
+        }
+    }
+
+    function restartStream() {
+        if (!root.isPrimaryInstance)
+            return;
+        reconnectTimer.stop();
+        if (watchProc.running)
+            watchProc.running = false;
+        Qt.callLater(root.ensureStreamRunning);
         Qt.callLater(root.refreshNow);
+    }
+
+    function applyFleetPayload(rawLine) {
+        var trimmed = (rawLine || "").trim();
+        if (!trimmed)
+            return;
+        try {
+            var parsed = JSON.parse(trimmed);
+            sharedFleet.set(parsed);
+            if (root.autoCollapseIdle && !root.autoCollapsedIdleApplied) {
+                var t = parsed.totals || {};
+                if (((t.blocked || 0) + (t.done || 0) + (t.working || 0)) > 0 && (t.idle || 0) > 0) {
+                    var nextFolded = Object.assign({}, sharedFoldedGroups.value || {});
+                    if (nextFolded["sec-idle"] === undefined)
+                        nextFolded["sec-idle"] = true;
+                    sharedFoldedGroups.set(nextFolded);
+                    root.autoCollapsedIdleApplied = true;
+                }
+            }
+        } catch (e) {}
+    }
+
+    function refreshNow() {
+        if (!root.pluginId || !root.pluginDir)
+            return;
+        if (root.isPrimaryInstance)
+            root.ensureStreamRunning();
+        if (oneShotProc.running)
+            return;
+        sharedRefreshing.set(true);
+        oneShotProc.command = [
+            "python3",
+            root.collectorScript,
+            "--include-empty-spaces", root.includeEmptySpaces ? "1" : "0",
+            "--include-settled", root.includeSettledTabs ? "1" : "0"
+        ];
+        oneShotProc.running = true;
+        if (root.expandedAddr)
+            root.readTerminalPreview(root.expandedAddr);
+    }
+
+    Process {
+        id: watchProc
+        running: false
+
+        stdout: SplitParser {
+            onRead: line => root.applyFleetPayload(line)
+        }
+
+        onStarted: sharedStreamLive.set(true)
+
+        onExited: {
+            if (root.isPrimaryInstance) {
+                sharedStreamLive.set(false);
+                reconnectTimer.restart();
+            }
+        }
+    }
+
+    Process {
+        id: oneShotProc
+        running: false
+
+        stdout: StdioCollector {
+            onStreamFinished: {
+                sharedRefreshing.set(false);
+                root.applyFleetPayload(text);
+            }
+        }
+
+        onExited: sharedRefreshing.set(false)
+    }
+
+    Process {
+        id: readProc
+        running: false
+        property string targetAddr: ""
+
+        stdout: StdioCollector {
+            onStreamFinished: {
+                root.previewLoading = false;
+                var raw = (text || "").trim();
+                if (!raw || readProc.targetAddr !== root.expandedAddr)
+                    return;
+                try {
+                    var res = JSON.parse(raw);
+                    if (res.ok)
+                        root.previewText = res.text || "";
+                    else
+                        root.previewText = res.error ? ("(" + res.error + ")") : "";
+                } catch (e) {}
+            }
+        }
+
+        onExited: root.previewLoading = false
+    }
+
+    Process {
+        id: actionProc
+        running: false
+        property var pendingCallback: null
+        property string refreshPreviewAddr: ""
+
+        stdout: StdioCollector {
+            onStreamFinished: {
+                root.triageSending = false;
+                var raw = (text || "").trim();
+                var ok = false;
+                var errMsg = "";
+                if (raw) {
+                    try {
+                        var res = JSON.parse(raw);
+                        ok = !!res.ok;
+                        errMsg = res.error || "";
+                    } catch (e) {}
+                }
+                if (actionProc.pendingCallback) {
+                    var cb = actionProc.pendingCallback;
+                    actionProc.pendingCallback = null;
+                    cb(ok, errMsg);
+                }
+                if (actionProc.refreshPreviewAddr && actionProc.refreshPreviewAddr === root.expandedAddr)
+                    previewRefreshTimer.restart();
+                delayedRefreshTimer.restart();
+            }
+        }
+
+        onExited: root.triageSending = false
+    }
+
+    Timer {
+        id: reconnectTimer
+        interval: 2500
+        repeat: false
+        onTriggered: root.ensureStreamRunning()
+    }
+
+    Timer {
+        id: delayedRefreshTimer
+        interval: 260
+        repeat: false
+        onTriggered: root.refreshNow()
+    }
+
+    Timer {
+        id: previewRefreshTimer
+        interval: 340
+        repeat: false
+        onTriggered: {
+            if (root.expandedAddr)
+                root.readTerminalPreview(root.expandedAddr);
+        }
+    }
+
+    Timer {
+        id: confirmResetTimer
+        interval: 3500
+        repeat: false
+        onTriggered: root.confirmKillAddr = ""
+    }
+
+    Timer {
+        id: livePreviewPoller
+        interval: 2800
+        repeat: true
+        running: root.expandedAddr !== "" && root.isPopoutOpen()
+        onTriggered: root.readTerminalPreview(root.expandedAddr)
+    }
+
+    // ── Fold & Inline Triage Actions ──
+    function toggleGroupFold(groupId) {
+        var next = Object.assign({}, sharedFoldedGroups.value || {});
+        next[groupId] = !next[groupId];
+        sharedFoldedGroups.set(next);
+    }
+
+    function isGroupFolded(groupId) {
+        var fg = sharedFoldedGroups.value;
+        return !!(fg && fg[groupId]);
+    }
+
+    function toggleParentFold(addr) {
+        var next = Object.assign({}, sharedFoldedParents.value || {});
+        next[addr] = !next[addr];
+        sharedFoldedParents.set(next);
+    }
+
+    function isParentFolded(addr) {
+        var fp = sharedFoldedParents.value;
+        return !!(fp && fp[addr]);
+    }
+
+    function toggleExpanded(addr) {
+        root.confirmKillAddr = "";
+        root.triageStatusMsg = "";
+        if (root.expandedAddr === addr) {
+            root.expandedAddr = "";
+            root.previewText = "";
+            return;
+        }
+        root.expandedAddr = addr;
+        root.previewText = "";
+        root.readTerminalPreview(addr);
+    }
+
+    function readTerminalPreview(addr) {
+        if (!addr || !root.pluginDir || readProc.running)
+            return;
+        root.previewLoading = true;
+        readProc.targetAddr = addr;
+        readProc.command = ["python3", root.focusScript, "read", addr, "15"];
+        readProc.running = true;
+    }
+
+    function sendQuickReply(addr, text, isBlocked, callback) {
+        var msg = (text || "").trim();
+        if (!addr || !msg || !root.pluginDir || actionProc.running)
+            return;
+        root.triageSending = true;
+        root.triageStatusMsg = "";
+        actionProc.pendingCallback = callback || null;
+        actionProc.refreshPreviewAddr = addr;
+        var cmd = ["python3", root.focusScript, "send", addr, msg];
+        if (isBlocked)
+            cmd.push("--force");
+        actionProc.command = cmd;
+        actionProc.running = true;
+    }
+
+    function interruptAgent(addr) {
+        if (!addr || !root.pluginDir || actionProc.running)
+            return;
+        actionProc.pendingCallback = null;
+        actionProc.refreshPreviewAddr = addr;
+        actionProc.command = ["python3", root.focusScript, "interrupt", addr];
+        actionProc.running = true;
+    }
+
+    function togglePin(addr, currentlyPinned) {
+        if (!addr || !root.pluginDir)
+            return;
+        Quickshell.execDetached(["python3", root.focusScript, "pin", addr, (!currentlyPinned) ? "true" : "false"]);
+        delayedRefreshTimer.restart();
+    }
+
+    function killTerminal(addr) {
+        if (!addr || !root.pluginDir)
+            return;
+        if (root.confirmKillAddr !== addr) {
+            root.confirmKillAddr = addr;
+            confirmResetTimer.restart();
+            return;
+        }
+        root.confirmKillAddr = "";
+        if (root.expandedAddr === addr) {
+            root.expandedAddr = "";
+            root.previewText = "";
+        }
+        Quickshell.execDetached(["python3", root.focusScript, "kill", addr]);
+        delayedRefreshTimer.restart();
+    }
+
+    function removeFinished(addr) {
+        if (!addr || !root.pluginDir)
+            return;
+        if (root.expandedAddr === addr) {
+            root.expandedAddr = "";
+            root.previewText = "";
+        }
+        Quickshell.execDetached(["python3", root.focusScript, "rm", addr]);
+        delayedRefreshTimer.restart();
+    }
+
+    function clearAllFinished() {
+        if (!root.pluginDir || actionProc.running)
+            return;
+        actionProc.pendingCallback = null;
+        actionProc.refreshPreviewAddr = "";
+        actionProc.command = ["python3", root.focusScript, "rm-all-finished"];
+        actionProc.running = true;
+    }
+
+    function spawnNew(mode, machine, argvList, folder, name, task) {
+        if (!root.pluginDir)
+            return;
+        root.showNewDrawer = false;
+        if (mode !== "bg")
+            root.closePopoutImmediately();
+        Quickshell.execDetached([
+            "python3",
+            root.focusScript,
+            "spawn",
+            mode || "space",
+            machine || "local",
+            JSON.stringify(argvList || []),
+            folder || "",
+            name || "",
+            task || ""
+        ]);
+        delayedRefreshTimer.restart();
+    }
+
+    // ── Control Center Integration ──
+    ccWidgetIcon: "hub"
+    ccWidgetPrimaryText: I18n.trFor("duxHerdrFleet", "Herdr Fleet")
+    ccWidgetSecondaryText: root.stateSummaryText
+    ccWidgetIsActive: ((totals.blocked || 0) + (totals.done || 0) + (totals.working || 0)) > 0
+    onCcWidgetToggled: root.focusHerdrWindow()
+
+    ccDetailContent: Component {
+        StyledRect {
+            width: parent ? parent.width : Theme.smallBreakpoint
+            implicitHeight: ccCol.implicitHeight + Theme.spacingM * 2
+            radius: Theme.cornerRadius
+            color: Theme.surfaceContainerHigh
+
+            Column {
+                id: ccCol
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: Theme.spacingM
+                spacing: Theme.spacingXS
+
+                StyledText {
+                    width: parent.width
+                    visible: (root.fleet.agents || []).length === 0
+                    text: I18n.trFor("duxHerdrFleet", "No active Herdr agents")
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: Theme.surfaceVariantText
+                }
+
+                Repeater {
+                    model: (root.fleet.agents || []).slice(0, 6)
+
+                    delegate: StyledRect {
+                        id: ccRowCard
+                        required property var modelData
+                        width: ccCol.width
+                        height: ccItemRow.implicitHeight + Theme.spacingXS * 2
+                        radius: Theme.cornerRadiusSmall
+                        color: ccItemMouse.containsMouse ? Theme.surfaceContainerHighest : Theme.surfaceContainer
+
+                        Row {
+                            id: ccItemRow
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            anchors.leftMargin: Theme.spacingS
+                            anchors.rightMargin: Theme.spacingS
+                            spacing: Theme.spacingS
+
+                            Rectangle {
+                                width: Math.round(Theme.fontSizeSmall * 0.6)
+                                height: width
+                                radius: Theme.cornerRadiusFull
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: ccRowCard.modelData.agent_status === "idle" ? "transparent" : root.statusColor(ccRowCard.modelData.agent_status)
+                                border.width: ccRowCard.modelData.agent_status === "idle" ? Theme.outlineWidth : 0
+                                border.color: Theme.surfaceVariantText
+                            }
+
+                            StyledText {
+                                width: parent.width - Theme.spacingXL * 3
+                                elide: Text.ElideRight
+                                text: (ccRowCard.modelData.agent || "") + "  " + (ccRowCard.modelData.title || "")
+                                font.pixelSize: Theme.fontSizeSmall
+                                color: Theme.surfaceText
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+
+                            StyledText {
+                                text: ccRowCard.modelData.duration || ""
+                                font.pixelSize: Theme.fontSizeSmall
+                                color: Theme.surfaceVariantText
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                        }
+
+                        MouseArea {
+                            id: ccItemMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.focusAgent(ccRowCard.modelData)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     function statusColor(st) {
         switch (st) {
-        case "blocked": return Theme.error;
-        case "working": return Theme.primary;
-        case "idle": return Theme.warning;
-        case "done": return Theme.success;
-        default: return Theme.surfaceText;
+        case "blocked":
+        case "error":
+            return Theme.error;
+        case "done":
+            return Theme.success;
+        case "working":
+            return Theme.primary;
+        case "idle":
+            return Theme.surfaceVariantText;
+        default:
+            return Theme.surfaceText;
         }
     }
 
     function statusIcon(st) {
         switch (st) {
-        case "blocked": return "warning";
-        case "working": return "bolt";
-        case "idle": return "pause_circle";
-        case "done": return "check_circle";
-        default: return "help";
+        case "blocked":
+        case "error":
+            return "error";
+        case "done":
+            return "check_circle";
+        case "working":
+            return "bolt";
+        case "idle":
+            return "radio_button_unchecked";
+        default:
+            return "help";
         }
     }
 
     function statusLabel(st) {
         switch (st) {
-        case "blocked": return I18n.trFor("duxHerdrFleet", "blocked");
-        case "working": return I18n.trFor("duxHerdrFleet", "working");
-        case "idle": return I18n.trFor("duxHerdrFleet", "idle");
-        case "done": return I18n.trFor("duxHerdrFleet", "done");
-        default: return I18n.trFor("duxHerdrFleet", "unknown");
+        case "blocked":
+            return I18n.trFor("duxHerdrFleet", "Needs you");
+        case "error":
+            return I18n.trFor("duxHerdrFleet", "Error");
+        case "done":
+            return I18n.trFor("duxHerdrFleet", "Done");
+        case "working":
+            return I18n.trFor("duxHerdrFleet", "Working");
+        case "idle":
+            return I18n.trFor("duxHerdrFleet", "Idle");
+        default:
+            return I18n.trFor("duxHerdrFleet", "Unknown");
         }
     }
 
-    function machineIcon(m) {
-        if (!m) return "dns";
-        if (m.backend === "hc") return "desktop_windows";
-        if (m.isLocal) return "computer";
-        return "dns";
+    function kindLabel(kind) {
+        switch (kind) {
+        case "permission":
+            return I18n.trFor("duxHerdrFleet", "permission");
+        case "question":
+            return I18n.trFor("duxHerdrFleet", "question");
+        case "auth":
+            return I18n.trFor("duxHerdrFleet", "auth");
+        case "error":
+            return I18n.trFor("duxHerdrFleet", "error");
+        default:
+            return "";
+        }
+    }
+
+    function sectionTitle(group) {
+        if (!group)
+            return "";
+        switch (group.kind) {
+        case "pinned":
+            return I18n.trFor("duxHerdrFleet", "Pinned");
+        case "needs_you":
+            return I18n.trFor("duxHerdrFleet", "Needs you");
+        case "done":
+            return I18n.trFor("duxHerdrFleet", "Done");
+        case "working":
+            return I18n.trFor("duxHerdrFleet", "Working");
+        case "idle":
+            return I18n.trFor("duxHerdrFleet", "Idle");
+        default:
+            return group.label || "";
+        }
     }
 
     readonly property color barIconColor: {
-        if ((totals.agents || 0) === 0)
-            return Theme.widgetIconColor;
         if ((totals.blocked || 0) > 0)
             return Theme.error;
         if ((totals.working || 0) > 0)
             return Theme.primary;
-        return Theme.primary;
+        if ((totals.done || 0) > 0)
+            return Theme.success;
+        return Theme.widgetIconColor;
     }
 
-    readonly property string pillLabelText: {
-        var total = totals.agents || 0;
+    // Per-state bar items in Herdr priority order: blocked -> done -> working -> idle
+    readonly property var pillStateItems: {
+        if (pillDisplayMode === "iconOnly")
+            return [];
         var blocked = totals.blocked || 0;
+        var done = totals.done || 0;
         var working = totals.working || 0;
-        if (pillDisplayMode === "iconOnly" || total === 0)
-            return "";
-        if (pillDisplayMode === "activeOnly") {
-            var active = blocked + working;
-            return active > 0 ? active.toString() : "";
+        var idle = totals.idle || 0;
+        var total = totals.agents || 0;
+
+        if (pillDisplayMode === "total") {
+            if (total <= 0)
+                return [];
+            var topSt = blocked > 0 ? "blocked" : (working > 0 ? "working" : (done > 0 ? "done" : "idle"));
+            return [{ status: topSt, count: total, ring: topSt === "idle", showDot: false }];
         }
-        if (pillDisplayMode === "breakdown") {
-            var parts = [];
-            if (blocked > 0) parts.push(blocked + "!");
-            if (working > 0) parts.push(working + "⚡");
-            parts.push(total.toString());
-            return parts.join("·");
-        }
-        return total.toString();
+
+        var items = [];
+        if (blocked > 0)
+            items.push({ status: "blocked", count: blocked, ring: false, showDot: true });
+        if (done > 0)
+            items.push({ status: "done", count: done, ring: false, showDot: true });
+        if (working > 0)
+            items.push({ status: "working", count: working, ring: false, showDot: true });
+        if (pillDisplayMode === "byState" && idle > 0)
+            items.push({ status: "idle", count: idle, ring: true, showDot: true });
+        return items;
     }
 
-    readonly property var visibleMachines: {
-        var list = root.machines || [];
-        if (root.selectedMachine === "all")
-            return list;
-        var filtered = [];
-        for (var i = 0; i < list.length; i++) {
-            if (list[i].id === root.selectedMachine)
-                filtered.push(list[i]);
-        }
-        return filtered.length > 0 ? filtered : list;
+    readonly property string stateSummaryText: {
+        var parts = [];
+        if ((totals.blocked || 0) > 0)
+            parts.push(I18n.trFor("duxHerdrFleet", "%1 needs you").arg(totals.blocked));
+        if ((totals.done || 0) > 0)
+            parts.push(I18n.trFor("duxHerdrFleet", "%1 done").arg(totals.done));
+        if ((totals.working || 0) > 0)
+            parts.push(I18n.trFor("duxHerdrFleet", "%1 working").arg(totals.working));
+        if ((totals.idle || 0) > 0 || parts.length === 0)
+            parts.push(I18n.trFor("duxHerdrFleet", "%1 idle").arg(totals.idle || 0));
+        return parts.join(" · ");
     }
 
-    function agentMatchesSearch(ag, m, ws, q) {
+    readonly property string headerSubtitleText: {
+        if (!fleet.ok)
+            return I18n.trFor("duxHerdrFleet", "herdr-core offline — start `hc`");
+        var hostPart = I18n.trFor("duxHerdrFleet", "%1/%2 hosts").arg(totals.machines_reachable || 0).arg(totals.machines_total || 0);
+        var spacePart = I18n.trFor("duxHerdrFleet", "%1 spaces").arg(totals.spaces || 0);
+        var livePart = sharedStreamLive.value ? I18n.trFor("duxHerdrFleet", "live") : I18n.trFor("duxHerdrFleet", "syncing");
+        return root.stateSummaryText + "  ·  " + spacePart + " · " + hostPart + " · " + livePart;
+    }
+
+    function agentMatchesFilters(ag, checkStatus) {
+        if (!ag)
+            return false;
+        if (root.selectedMachine !== "all" && ag.machine_id !== root.selectedMachine)
+            return false;
+        if (checkStatus && root.selectedStatus !== "all" && ag.agent_status !== root.selectedStatus)
+            return false;
+        var q = root.searchQuery;
         if (!q)
             return true;
+        var subText = "";
+        var subs = ag.sub_agents || [];
+        for (var s = 0; s < subs.length; s++) {
+            subText += " " + (subs[s].title || "") + " " + (subs[s].agent || "") + " " + (subs[s].address || "");
+        }
         var haystack = [
-            ag ? (ag.title || "") : "",
-            ag ? (ag.subtitle || "") : "",
-            ag ? (ag.agent || "") : "",
-            ag ? (ag.pane_id || "") : "",
-            ag ? (ag.cwd || "") : "",
-            ag ? (ag.agent_status || "") : "",
-            ag ? root.statusLabel(ag.agent_status) : "",
-            ws ? (ws.label || "") : "",
-            ws ? (ws.workspace_id || "") : "",
-            m ? (m.label || "") : "",
-            m ? (m.short_label || "") : "",
-            m ? (m.id || "") : "",
-            m ? (m.backend || "") : ""
+            ag.title || "",
+            ag.detail || "",
+            ag.space_name || "",
+            ag.tab_name || "",
+            ag.agent || "",
+            ag.program_name || "",
+            ag.address || "",
+            ag.msg || "",
+            ag.cwd || "",
+            ag.machine_id || "",
+            ag.machine_label || "",
+            ag.agent_status || "",
+            ag.status_kind || "",
+            (ag.tags || []).join(" "),
+            root.statusLabel(ag.agent_status),
+            subText
         ].join(" ").toLowerCase();
+
         var terms = q.split(/\s+/);
         for (var i = 0; i < terms.length; i++) {
             if (terms[i] && haystack.indexOf(terms[i]) < 0)
@@ -221,242 +776,66 @@ PluginComponent {
         return true;
     }
 
-    function filteredAgentsForWorkspace(m, ws) {
-        var list = (ws && ws.agents) || [];
-        var q = root.searchQuery;
-        var st = root.selectedStatus;
-        if (!q && st === "all")
-            return list;
-        var out = [];
+    readonly property var scopedStatusCounts: {
+        var counts = { blocked: 0, done: 0, working: 0, idle: 0, total: 0 };
+        var list = fleet.agents || [];
         for (var i = 0; i < list.length; i++) {
             var ag = list[i];
-            if (st !== "all" && (ag ? ag.agent_status : "") !== st)
+            if (!root.agentMatchesFilters(ag, false))
                 continue;
-            if (q && !root.agentMatchesSearch(ag, m, ws, q))
-                continue;
-            out.push(ag);
-        }
-        return out;
-    }
-
-    function filteredWorkspacesForMachine(m) {
-        var wsList = (m && m.workspaces) || [];
-        var q = root.searchQuery;
-        var st = root.selectedStatus;
-        if (!q && st === "all")
-            return wsList;
-        var out = [];
-        for (var i = 0; i < wsList.length; i++) {
-            var ws = wsList[i];
-            var matchedAgents = root.filteredAgentsForWorkspace(m, ws);
-            if (matchedAgents.length > 0 || (st === "all" && root.includeEmptySpaces && root.agentMatchesSearch(null, m, ws, q)))
-                out.push(ws);
-        }
-        return out;
-    }
-
-    // Status pill counts follow the machine filter and the search query (not the status
-    // filter itself), so a pill never advertises agents the tree below cannot show.
-    readonly property var scopedStatusCounts: {
-        var counts = { blocked: 0, working: 0, idle: 0, done: 0, unknown: 0, total: 0 };
-        var q = root.searchQuery;
-        var mList = root.visibleMachines || [];
-        for (var i = 0; i < mList.length; i++) {
-            var wsList = (mList[i] && mList[i].workspaces) || [];
-            for (var j = 0; j < wsList.length; j++) {
-                var agList = wsList[j].agents || [];
-                for (var k = 0; k < agList.length; k++) {
-                    var ag = agList[k];
-                    if (q && !root.agentMatchesSearch(ag, mList[i], wsList[j], q))
-                        continue;
-                    var st = counts[ag.agent_status] !== undefined ? ag.agent_status : "unknown";
-                    counts[st] += 1;
-                    counts.total += 1;
-                }
-            }
+            var st = counts[ag.agent_status] !== undefined ? ag.agent_status : "idle";
+            counts[st] += 1;
+            counts.total += 1;
         }
         return counts;
     }
 
-    readonly property var firstMatchingAgent: {
-        var mList = root.visibleMachines || [];
-        for (var i = 0; i < mList.length; i++) {
-            var m = mList[i];
-            var wsList = root.filteredWorkspacesForMachine(m);
-            for (var j = 0; j < wsList.length; j++) {
-                var agList = root.filteredAgentsForWorkspace(m, wsList[j]);
-                if (agList.length > 0)
-                    return agList[0];
+    readonly property var visibleGroups: {
+        var rawGroups = root.sortMode === "space" ? (fleet.space_groups || []) : (fleet.priority_groups || []);
+        var out = [];
+        for (var i = 0; i < rawGroups.length; i++) {
+            var g = rawGroups[i];
+            if (root.sortMode === "space" && g.kind === "space" && root.selectedMachine !== "all" && g.machine_id !== root.selectedMachine)
+                continue;
+            var ags = g.agents || [];
+            var filtered = [];
+            for (var j = 0; j < ags.length; j++) {
+                if (root.agentMatchesFilters(ags[j], true))
+                    filtered.push(ags[j]);
+            }
+            if (filtered.length > 0) {
+                var topSt = filtered[0].agent_status;
+                out.push(Object.assign({}, g, {
+                    visibleAgents: filtered,
+                    visibleCount: filtered.length,
+                    top_status: topSt
+                }));
+            } else if (root.sortMode === "space" && g.kind === "space" && root.includeEmptySpaces && root.selectedStatus === "all" && !root.searchQuery) {
+                out.push(Object.assign({}, g, {
+                    visibleAgents: [],
+                    visibleCount: 0
+                }));
             }
         }
-        return null;
+        return out;
     }
 
     readonly property int matchingAgentCount: {
-        var count = 0;
-        var mList = root.visibleMachines || [];
-        for (var i = 0; i < mList.length; i++) {
-            var m = mList[i];
-            var wsList = root.filteredWorkspacesForMachine(m);
-            for (var j = 0; j < wsList.length; j++) {
-                count += root.filteredAgentsForWorkspace(m, wsList[j]).length;
-            }
-        }
-        return count;
+        var n = 0;
+        var gs = root.visibleGroups || [];
+        for (var i = 0; i < gs.length; i++)
+            n += gs[i].visibleCount || 0;
+        return n;
     }
 
-    function mergeCachedRemoteMachines(freshPayload) {
-        if (!freshPayload || root.lastPollIncludedRemote || !root.includeRemoteMachines)
-            return freshPayload;
-        var prevMachines = (sharedFleet.value && sharedFleet.value.machines) || [];
-        var remoteCached = [];
-        var hcRemoteById = {};
-        for (var i = 0; i < prevMachines.length; i++) {
-            var pm = prevMachines[i];
-            if (!pm || pm.isLocal)
-                continue;
-            if (pm.backend === "herdr")
-                remoteCached.push(pm);
-            else if (pm.backend === "hc")
-                hcRemoteById[pm.id] = pm;
+    readonly property var firstMatchingAgent: {
+        var gs = root.visibleGroups || [];
+        for (var i = 0; i < gs.length; i++) {
+            var list = gs[i].visibleAgents || [];
+            if (list.length > 0)
+                return list[0];
         }
-        if (remoteCached.length === 0 && Object.keys(hcRemoteById).length === 0)
-            return freshPayload;
-
-        var localList = (freshPayload.machines || []).slice();
-        var mergedMachines = [];
-        var insertedRemote = false;
-        for (var j = 0; j < localList.length; j++) {
-            var item = localList[j];
-            if (item.backend === "hc" && !insertedRemote) {
-                mergedMachines = mergedMachines.concat(remoteCached);
-                insertedRemote = true;
-            }
-            if (item.backend === "hc" && !item.isLocal && hcRemoteById[item.id]) {
-                var cachedHc = hcRemoteById[item.id];
-                var freshWsLen = (item.workspaces && item.workspaces.length) || 0;
-                var cachedWsLen = (cachedHc.workspaces && cachedHc.workspaces.length) || 0;
-                if (freshWsLen === 0 && (cachedWsLen > 0 || !cachedHc.reachable))
-                    item = cachedHc;
-            }
-            mergedMachines.push(item);
-        }
-        if (!insertedRemote)
-            mergedMachines = mergedMachines.concat(remoteCached);
-
-        var totals = {
-            machines_total: mergedMachines.length,
-            machines_reachable: 0,
-            workspaces: 0,
-            agents: 0,
-            blocked: 0,
-            working: 0,
-            idle: 0,
-            done: 0
-        };
-        var flatAgents = [];
-        for (var k = 0; k < mergedMachines.length; k++) {
-            var m = mergedMachines[k];
-            if (m.reachable)
-                totals.machines_reachable += 1;
-            var wsList = m.workspaces || [];
-            totals.workspaces += wsList.length;
-            var c = m.counts || {};
-            totals.agents += c.total || 0;
-            totals.blocked += c.blocked || 0;
-            totals.working += c.working || 0;
-            totals.idle += c.idle || 0;
-            totals.done += c.done || 0;
-            for (var w = 0; w < wsList.length; w++) {
-                var agList = wsList[w].agents || [];
-                for (var a = 0; a < agList.length; a++)
-                    flatAgents.push(agList[a]);
-            }
-        }
-        return {
-            ok: totals.machines_reachable > 0,
-            totals: totals,
-            machines: mergedMachines,
-            agents: flatAgents
-        };
-    }
-
-    Process {
-        id: collectorProc
-        running: false
-
-        stdout: StdioCollector {
-            onStreamFinished: {
-                sharedRefreshing.set(false);
-                var raw = (text || "").trim();
-                if (!raw) {
-                    sharedFailures.set(Math.min(sharedFailures.value + 1, root.maxBackoffSteps));
-                    return;
-                }
-                try {
-                    var parsed = JSON.parse(raw);
-                    sharedFleet.set(root.mergeCachedRemoteMachines(parsed));
-                    sharedFailures.set(0);
-                } catch (e) {
-                    sharedFailures.set(Math.min(sharedFailures.value + 1, root.maxBackoffSteps));
-                }
-            }
-        }
-
-        onExited: code => {
-            sharedRefreshing.set(false);
-            if (code !== 0) {
-                sharedFailures.set(Math.min(sharedFailures.value + 1, root.maxBackoffSteps));
-            }
-            if (root.pendingRemoteRefresh) {
-                root.pendingRemoteRefresh = false;
-                Qt.callLater(() => root.runCollector(true));
-            }
-        }
-    }
-
-    // Remote SSH snapshots are queried on initial load, while the popout is open, or on manual refresh,
-    // avoiding periodic background SSH fanout while keeping the local bar pill and hc spaces live.
-    function runCollector(pollRemote) {
-        if (!root.pluginId || !root.pluginDir)
-            return;
-        if (collectorProc.running) {
-            if (pollRemote)
-                root.pendingRemoteRefresh = true;
-            return;
-        }
-        var queryRemote = (pollRemote === undefined ? root.isPopoutOpen() : pollRemote) && root.includeRemoteMachines;
-        root.lastPollIncludedRemote = queryRemote;
-        if (queryRemote)
-            sharedLastRemotePoll.set(Date.now());
-        sharedRefreshing.set(true);
-        collectorProc.command = [
-            "python3",
-            root.collectorScript,
-            "--include-hc", root.includeHerdrCore ? "1" : "0",
-            "--include-remote", queryRemote ? "1" : "0",
-            "--include-empty-spaces", root.includeEmptySpaces ? "1" : "0"
-        ];
-        collectorProc.running = true;
-    }
-
-    function maybeRefresh() {
-        if (!root.pluginId)
-            return;
-        var now = Date.now();
-        var isInitialScan = (sharedLastPoll.value === 0);
-        if (!isInitialScan && now - sharedLastPoll.value < root.currentIntervalMs - 500)
-            return;
-        sharedLastPoll.set(now);
-        var remoteDue = root.remoteIntervalMs > 0 && now - sharedLastRemotePoll.value >= root.remoteIntervalMs - 500;
-        root.runCollector(isInitialScan || root.isPopoutOpen() || remoteDue);
-    }
-
-    function refreshNow() {
-        if (!root.pluginId)
-            return;
-        sharedLastPoll.set(Date.now());
-        root.runCollector(true);
+        return null;
     }
 
     function closePopoutImmediately() {
@@ -472,37 +851,54 @@ PluginComponent {
             return;
         root.closePopoutImmediately();
         Quickshell.execDetached([
-            "env", "DUX_HERDR_ENDPOINT_SWITCH=" + root.endpointSwitchMode,
-            "bash",
+            "python3",
             root.focusScript,
             "agent",
-            agent.backend || "herdr",
-            agent.machine_id || "local",
+            agent.address || "",
             agent.pane_id || "",
-            agent.workspace_id || "",
-            agent.tab_id || "",
-            agent.workspace_label || ""
+            agent.space_id || "",
+            agent.tab_id || ""
         ]);
     }
 
-    function focusWorkspace(machine, ws) {
-        if (!machine || !ws || !root.pluginDir)
+    function focusSubAgent(subItem) {
+        if (!subItem || !root.pluginDir)
             return;
-        var agList = ws.agents || [];
-        var firstTab = agList.length > 0 ? (agList[0].tab_id || "") : "";
-        var firstPane = agList.length > 0 ? (agList[0].pane_id || "") : "";
+        root.closePopoutImmediately();
+        if (subItem.has_pane) {
+            Quickshell.execDetached(["python3", root.focusScript, "agent", subItem.address || "", subItem.pane_id || ""]);
+        } else {
+            Quickshell.execDetached(["python3", root.focusScript, "peek", subItem.address || ""]);
+        }
+    }
+
+    function peekTerminal(addr) {
+        if (!addr || !root.pluginDir)
+            return;
+        root.closePopoutImmediately();
+        Quickshell.execDetached(["python3", root.focusScript, "peek", addr]);
+    }
+
+    function keepHeadlessAsPane(addr) {
+        if (!addr || !root.pluginDir)
+            return;
+        root.closePopoutImmediately();
+        Quickshell.execDetached(["python3", root.focusScript, "keep-pane", addr, "tab"]);
+    }
+
+    function focusSpaceGroup(group) {
+        if (!group || !group.space_id || !root.pluginDir)
+            return;
+        var ags = group.visibleAgents || group.agents || [];
+        var firstAddr = ags.length > 0 ? (ags[0].address || "") : "";
         root.closePopoutImmediately();
         Quickshell.execDetached([
-            "env", "DUX_HERDR_ENDPOINT_SWITCH=" + root.endpointSwitchMode,
-            "bash",
+            "python3",
             root.focusScript,
-            "workspace",
-            machine.backend || "herdr",
-            machine.id || "local",
-            ws.workspace_id || "",
-            firstTab,
-            ws.label || "",
-            firstPane
+            "space",
+            group.space_id || "",
+            group.machine_id || "local",
+            firstAddr
         ]);
     }
 
@@ -510,83 +906,17 @@ PluginComponent {
         if (!root.pluginDir)
             return;
         root.closePopoutImmediately();
-        Quickshell.execDetached(["bash", root.focusScript, "window"]);
+        Quickshell.execDetached(["python3", root.focusScript, "window"]);
     }
 
-    function interceptHerdrNotifications() {
-        if (!root.interceptNotifications || !root.pluginDir || typeof NotificationService === "undefined" || !NotificationService)
+    function openHerdrMachineSettings() {
+        if (!root.pluginDir)
             return;
-        var roots = Local.HerdrFleetController.liveRoots || [];
-        if (roots.length > 0 && roots[0] !== root)
-            return;
-
-        var wrappers = NotificationService.allWrappers || [];
-        var seen = Object.assign({}, sharedInterceptedNotifs.value || {});
-        var toReemit = [];
-        for (var i = 0; i < wrappers.length; i++) {
-            var w = wrappers[i];
-            if (!w || !w.notification)
-                continue;
-            var app = (w.appName || "").toString().trim().toLowerCase();
-            if (app !== "herdr")
-                continue;
-            var actions = w.actions || [];
-            if (actions.length > 0)
-                continue;
-            var nid = (w.notification.id !== undefined ? w.notification.id : "").toString() + ":" + (w.time ? w.time.getTime() : 0);
-            if (seen[nid])
-                continue;
-            seen[nid] = true;
-            toReemit.push({
-                wrapper: w,
-                summary: (w.summary || "").toString(),
-                body: (w.body || "").toString()
-            });
-        }
-        if (toReemit.length === 0)
-            return;
-
-        var seenKeys = Object.keys(seen);
-        if (seenKeys.length > 200) {
-            var pruned = {};
-            for (var p = seenKeys.length - 200; p < seenKeys.length; p++)
-                pruned[seenKeys[p]] = true;
-            seen = pruned;
-        }
-        sharedInterceptedNotifs.set(seen);
-        Qt.callLater(() => {
-            // The copy is posted under its own app name ("Dux Herdr Fleet"), so DMS's
-            // burst deduplication does not treat it as the herdr original.
-            for (var j = 0; j < toReemit.length; j++) {
-                var item = toReemit[j];
-                try {
-                    if (item.wrapper && NotificationService.permanentlyDismissNotification)
-                        NotificationService.permanentlyDismissNotification(item.wrapper);
-                    else if (item.wrapper && item.wrapper.notification)
-                        item.wrapper.notification.dismiss();
-                } catch (e) {}
-                Quickshell.execDetached([
-                    "env", "DUX_HERDR_ENDPOINT_SWITCH=" + root.endpointSwitchMode,
-                    "bash",
-                    root.focusScript,
-                    "reemit-notification",
-                    item.summary,
-                    item.body
-                ]);
-            }
-            root.refreshNow();
-        });
+        root.closePopoutImmediately();
+        Quickshell.execDetached(["python3", root.focusScript, "app-cmd", "settings-machines"]);
     }
 
-    Connections {
-        target: typeof NotificationService !== "undefined" ? NotificationService : null
-        ignoreUnknownSignals: true
-        function onAllWrappersChanged() {
-            root.interceptHerdrNotifications();
-        }
-    }
-
-    // IPC handlers
+    // ── IPC Handlers ──
     function isPopoutOpen() {
         if (fleetOpenRequested && Date.now() - fleetOpenRequestedAt >= 1500)
             fleetOpenRequested = false;
@@ -615,7 +945,7 @@ PluginComponent {
     }
 
     function refreshFromIpc() {
-        refreshNow();
+        root.refreshNow();
         return "HERDR_REFRESH_QUEUED";
     }
 
@@ -623,17 +953,18 @@ PluginComponent {
         return JSON.stringify(root.totals);
     }
 
-    Timer {
-        interval: root.currentIntervalMs
-        running: !!root.pluginId
-        repeat: true
-        triggeredOnStart: true
-        onTriggered: root.maybeRefresh()
+    function focusUrgentFromIpc() {
+        if (!root.pluginDir)
+            return "HERDR_UNAVAILABLE";
+        root.closePopoutImmediately();
+        Quickshell.execDetached(["python3", root.focusScript, "focus-urgent"]);
+        return "HERDR_FOCUSING_URGENT";
     }
 
     popoutWidth: Theme.smallBreakpoint
     popoutHeight: Theme.dialogMaxWidth
 
+    // ── Horizontal Bar Pill (Herdr Ram SVG + Per-State Counters) ──
     horizontalBarPill: Component {
         Item {
             implicitWidth: hRow.implicitWidth
@@ -641,22 +972,53 @@ PluginComponent {
 
             Row {
                 id: hRow
-                spacing: Theme.spacingS
+                spacing: Theme.spacingXS
 
-                DIcon {
-                    name: "smart_toy"
-                    color: root.barIconColor
+                DSVGIcon {
+                    source: root.herdrIconPath
                     size: root.iconSize
+                    colorOverride: root.barIconColor
                     anchors.verticalCenter: parent.verticalCenter
                 }
 
-                StyledText {
-                    text: root.pillLabelText
-                    color: (root.totals.blocked || 0) > 0 ? Theme.error : Theme.surfaceText
-                    font.pixelSize: root.textSize
-                    font.weight: (root.totals.blocked || 0) > 0 ? Font.Bold : Font.Normal
+                Row {
+                    spacing: Theme.spacingXS
                     anchors.verticalCenter: parent.verticalCenter
-                    visible: root.pillLabelText.length > 0
+                    visible: root.pillStateItems.length > 0
+
+                    Repeater {
+                        model: root.pillStateItems
+
+                        delegate: Row {
+                            id: pillSeg
+                            required property var modelData
+                            spacing: Theme.spacingXXS
+                            anchors.verticalCenter: parent.verticalCenter
+
+                            Rectangle {
+                                visible: !!pillSeg.modelData.showDot
+                                width: Math.max(Theme.spacingXS, Math.round(root.textSize * 0.48))
+                                height: width
+                                radius: Theme.cornerRadiusFull
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: pillSeg.modelData.ring ? "transparent" : root.statusColor(pillSeg.modelData.status)
+                                border.width: pillSeg.modelData.ring ? Theme.outlineWidth : 0
+                                border.color: root.statusColor(pillSeg.modelData.status)
+                            }
+
+                            StyledText {
+                                text: pillSeg.modelData.count.toString()
+                                color: pillSeg.modelData.status === "idle"
+                                    ? Theme.surfaceVariantText
+                                    : root.statusColor(pillSeg.modelData.status)
+                                font.pixelSize: root.textSize
+                                font.weight: (pillSeg.modelData.status === "blocked" || pillSeg.modelData.status === "done")
+                                    ? Font.Bold
+                                    : Font.Normal
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                        }
+                    }
                 }
             }
 
@@ -672,6 +1034,7 @@ PluginComponent {
         }
     }
 
+    // ── Vertical Bar Pill (Herdr Ram SVG + Stacked Per-State Counters) ──
     verticalBarPill: Component {
         Item {
             implicitWidth: vCol.implicitWidth
@@ -679,21 +1042,30 @@ PluginComponent {
 
             Column {
                 id: vCol
-                spacing: Theme.spacingXS
+                spacing: Theme.spacingXXS
 
-                DIcon {
-                    name: "smart_toy"
-                    color: root.barIconColor
+                DSVGIcon {
+                    source: root.herdrIconPath
                     size: root.iconSize
+                    colorOverride: root.barIconColor
                     anchors.horizontalCenter: parent.horizontalCenter
                 }
 
-                StyledText {
-                    text: (root.totals.agents || 0).toString()
-                    color: (root.totals.blocked || 0) > 0 ? Theme.error : Theme.surfaceText
-                    font.pixelSize: root.textSize
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    visible: root.pillDisplayMode !== "iconOnly" && (root.totals.agents || 0) > 0
+                Repeater {
+                    model: root.pillStateItems
+
+                    delegate: StyledText {
+                        required property var modelData
+                        text: modelData.count.toString()
+                        color: modelData.status === "idle"
+                            ? Theme.surfaceVariantText
+                            : root.statusColor(modelData.status)
+                        font.pixelSize: root.textSize
+                        font.weight: (modelData.status === "blocked" || modelData.status === "done")
+                            ? Font.Bold
+                            : Font.Normal
+                        anchors.horizontalCenter: parent.horizontalCenter
+                    }
                 }
             }
 
@@ -709,11 +1081,17 @@ PluginComponent {
         }
     }
 
+    // ── Popout v2.0 ──
     popoutContent: Component {
         PopoutComponent {
             id: popout
             headerText: I18n.trFor("duxHerdrFleet", "Dux Herdr Fleet")
-            detailsText: I18n.trFor("duxHerdrFleet", "%1 agents · %2 spaces · %3/%4 hosts").arg(root.totals.agents || 0).arg(root.totals.workspaces || 0).arg(root.totals.machines_reachable || 0).arg(root.totals.machines_total || 0)
+            detailsText: root.headerSubtitleText
+
+            property string spawnMode: "space"
+            property string spawnMachine: "local"
+            property int spawnAgentIndex: 0
+            property string spawnFolder: "~"
 
             onParentPopoutChanged: {
                 if (parentPopout)
@@ -729,23 +1107,24 @@ PluginComponent {
                 target: popout.parentPopout
                 function onOpened() {
                     root.fleetOpenRequested = false;
+                    root.confirmKillAddr = "";
                     root.refreshNow();
                     Qt.callLater(() => searchInput.forceActiveFocus());
                 }
             }
 
             Column {
+                id: mainColumn
                 width: parent.width
                 spacing: Theme.spacingS
 
-                // ── Top Interactive Status Filter Pills (blocked, working, idle, done) ──
+                // ── 1. Interactive Status Filter Pills in Herdr Priority Order ──
                 Flow {
-                    id: statusFilterFlow
                     width: parent.width
                     spacing: Theme.spacingXS
 
                     Repeater {
-                        model: ["blocked", "working", "idle", "done"]
+                        model: ["blocked", "done", "working", "idle"]
 
                         delegate: StyledRect {
                             id: statusPill
@@ -758,31 +1137,36 @@ PluginComponent {
                             width: statusPillRow.implicitWidth + Theme.spacingS * 2
                             radius: Theme.cornerRadiusFull
                             color: isSelected
-                                ? Theme.withAlpha(accentColor, 0.24)
+                                ? Theme.withAlpha(accentColor, 0.22)
                                 : (statusPillMouse.containsMouse ? Theme.surfaceContainerHighest : Theme.surfaceContainer)
                             border.width: isSelected ? Theme.outlineWidth : 0
                             border.color: isSelected ? accentColor : "transparent"
-                            opacity: isSelected ? 1.0 : (root.selectedStatus !== "all" ? 0.65 : (statusCount > 0 ? 1.0 : 0.72))
+                            opacity: isSelected ? 1.0 : (root.selectedStatus !== "all" ? 0.62 : (statusCount > 0 ? 1.0 : 0.68))
 
                             Row {
                                 id: statusPillRow
                                 anchors.centerIn: parent
-                                spacing: Theme.spacingXXS
+                                spacing: Theme.spacingXS
 
-                                DIcon {
-                                    name: root.statusIcon(statusPill.modelData)
-                                    color: statusPill.accentColor
-                                    size: Theme.iconSizeSmall
+                                Rectangle {
+                                    width: Math.round(Theme.fontSizeSmall * 0.6)
+                                    height: width
+                                    radius: Theme.cornerRadiusFull
                                     anchors.verticalCenter: parent.verticalCenter
+                                    color: statusPill.modelData === "idle" ? "transparent" : statusPill.accentColor
+                                    border.width: statusPill.modelData === "idle" ? Theme.outlineWidth : 0
+                                    border.color: statusPill.accentColor
                                 }
 
                                 StyledText {
                                     text: statusPill.statusCount + " " + root.statusLabel(statusPill.modelData)
-                                    color: statusPill.isSelected || (statusPill.modelData === "blocked" && statusPill.statusCount > 0)
+                                    color: statusPill.isSelected
+                                        || ((statusPill.modelData === "blocked" || statusPill.modelData === "done") && statusPill.statusCount > 0)
                                         ? statusPill.accentColor
                                         : Theme.surfaceText
                                     font.pixelSize: Theme.fontSizeSmall
-                                    font.weight: statusPill.isSelected || (statusPill.modelData === "blocked" && statusPill.statusCount > 0)
+                                    font.weight: statusPill.isSelected
+                                        || ((statusPill.modelData === "blocked" || statusPill.modelData === "done") && statusPill.statusCount > 0)
                                         ? Font.Bold
                                         : Font.Normal
                                     anchors.verticalCenter: parent.verticalCenter
@@ -800,15 +1184,18 @@ PluginComponent {
                     }
                 }
 
-                // ── Live Search Bar + Quick Actions (hc toggle & refresh) ──
+                // ── 2. Search Bar + Sort Mode + Quick Launch (+) + Open Herdr + Refresh ──
                 Row {
-                    id: searchToolbarRow
+                    id: toolbarRow
                     width: parent.width
                     spacing: Theme.spacingXS
 
                     DSearchField {
                         id: searchInput
-                        width: Math.max(Theme.spacingXL * 3, parent.width - hcChip.width - refreshBtn.width - Theme.spacingXS * 2)
+                        width: Math.max(
+                            Theme.spacingXL * 3,
+                            parent.width - sortBtn.width - newBtn.width - openAppBtn.width - refreshBtn.width - Theme.spacingXS * 4
+                        )
                         placeholderText: I18n.trFor("duxHerdrFleet", "Search agents, spaces, machines, cwd…")
                         text: sharedSearchQuery.value || ""
                         onTextChanged: {
@@ -825,44 +1212,102 @@ PluginComponent {
                         }
                     }
 
-                    // Quick toggle for Herdr Desktop App (hc)
+                    // Sort toggle: Priority (Herdr Agents) <-> Grouped by space
                     StyledRect {
-                        id: hcChip
+                        id: sortBtn
                         height: searchInput.height
-                        width: hcRow.implicitWidth + Theme.spacingS * 2
+                        width: sortRow.implicitWidth + Theme.spacingS * 2
                         radius: Theme.cornerRadiusFull
-                        color: root.includeHerdrCore ? Theme.withAlpha(Theme.primary, 0.22) : Theme.surfaceContainer
-                        border.width: root.includeHerdrCore ? Theme.outlineWidth : 0
-                        border.color: root.includeHerdrCore ? Theme.withAlpha(Theme.primary, 0.55) : "transparent"
+                        color: sortMouse.containsMouse ? Theme.surfaceContainerHighest : Theme.surfaceContainer
 
                         Row {
-                            id: hcRow
+                            id: sortRow
                             anchors.centerIn: parent
-                            spacing: Theme.spacingXS
+                            spacing: Theme.spacingXXS
 
                             DIcon {
-                                name: "desktop_windows"
+                                name: root.sortMode === "space" ? "layers" : "schedule"
                                 size: Theme.iconSizeSmall
-                                color: root.includeHerdrCore ? Theme.primary : Theme.surfaceVariantText
+                                color: Theme.primary
                                 anchors.verticalCenter: parent.verticalCenter
                             }
+
                             StyledText {
-                                text: "hc"
+                                text: root.sortMode === "space"
+                                    ? I18n.trFor("duxHerdrFleet", "Spaces")
+                                    : I18n.trFor("duxHerdrFleet", "Priority")
                                 font.pixelSize: Theme.fontSizeSmall
-                                font.weight: root.includeHerdrCore ? Font.Medium : Font.Normal
-                                color: root.includeHerdrCore ? Theme.primary : Theme.surfaceVariantText
+                                font.weight: Font.Medium
+                                color: Theme.surfaceText
                                 anchors.verticalCenter: parent.verticalCenter
                             }
                         }
 
                         MouseArea {
+                            id: sortMouse
                             anchors.fill: parent
+                            hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: root.toggleHcQuick()
+                            onClicked: sharedSortMode.set(root.sortMode === "priority" ? "space" : "priority")
                         }
                     }
 
-                    // Refresh button
+                    // Quick Launch (+ New) toggle
+                    StyledRect {
+                        id: newBtn
+                        width: searchInput.height
+                        height: searchInput.height
+                        radius: Theme.cornerRadiusFull
+                        color: root.showNewDrawer
+                            ? Theme.primary
+                            : (newMouse.containsMouse ? Theme.surfaceContainerHighest : Theme.surfaceContainer)
+
+                        DIcon {
+                            anchors.centerIn: parent
+                            name: root.showNewDrawer ? "close" : "add"
+                            size: Theme.iconSizeSmall
+                            color: root.showNewDrawer ? Theme.onPrimary : Theme.surfaceText
+                        }
+
+                        MouseArea {
+                            id: newMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.showNewDrawer = !root.showNewDrawer
+                        }
+                    }
+
+                    // Open / Focus Herdr Desktop App
+                    StyledRect {
+                        id: openAppBtn
+                        width: searchInput.height
+                        height: searchInput.height
+                        radius: Theme.cornerRadiusFull
+                        color: openAppMouse.containsMouse ? Theme.surfaceContainerHighest : Theme.surfaceContainer
+
+                        DSVGIcon {
+                            anchors.centerIn: parent
+                            source: root.herdrIconPath
+                            size: Theme.iconSizeSmall
+                            colorOverride: root.fleet.app_running ? Theme.primary : Theme.surfaceVariantText
+                        }
+
+                        MouseArea {
+                            id: openAppMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                searchInput.focus = false;
+                                if (popout.parentPopout)
+                                    root.fleetPopout = popout.parentPopout;
+                                root.focusHerdrWindow();
+                            }
+                        }
+                    }
+
+                    // Manual Refresh
                     StyledRect {
                         id: refreshBtn
                         width: searchInput.height
@@ -887,31 +1332,264 @@ PluginComponent {
                     }
                 }
 
-                // ── Machine Filter Chips (multi-row Flow so all machines & hc hosts are visible) ──
+                // ── 3. Collapsible Quick-Launch Drawer (`+ New`) ──
+                StyledRect {
+                    id: newDrawer
+                    visible: root.showNewDrawer
+                    width: parent.width
+                    height: visible ? (newDrawerCol.implicitHeight + Theme.spacingM * 2) : 0
+                    radius: Theme.cornerRadius
+                    color: Theme.surfaceContainerHigh
+                    border.width: Theme.outlineWidth
+                    border.color: Theme.withAlpha(Theme.primary, 0.35)
+
+                    Column {
+                        id: newDrawerCol
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.margins: Theme.spacingM
+                        spacing: Theme.spacingS
+
+                        Row {
+                            width: parent.width
+                            spacing: Theme.spacingXS
+
+                            StyledText {
+                                text: I18n.trFor("duxHerdrFleet", "Launch in:")
+                                font.pixelSize: Theme.fontSizeSmall
+                                font.weight: Font.Medium
+                                color: Theme.surfaceVariantText
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+
+                            Repeater {
+                                model: [
+                                    { id: "space", label: I18n.trFor("duxHerdrFleet", "New space") },
+                                    { id: "tab", label: I18n.trFor("duxHerdrFleet", "New tab") },
+                                    { id: "bg", label: I18n.trFor("duxHerdrFleet", "Background (hc)") }
+                                ]
+
+                                delegate: StyledRect {
+                                    required property var modelData
+                                    readonly property bool activeMode: popout.spawnMode === modelData.id
+                                    height: modeLbl.implicitHeight + Theme.spacingXXS * 2
+                                    width: modeLbl.implicitWidth + Theme.spacingS * 2
+                                    radius: Theme.cornerRadiusFull
+                                    color: activeMode ? Theme.primary : Theme.surfaceContainer
+
+                                    StyledText {
+                                        id: modeLbl
+                                        anchors.centerIn: parent
+                                        text: modelData.label
+                                        font.pixelSize: Theme.fontSizeSmall
+                                        color: activeMode ? Theme.onPrimary : Theme.surfaceText
+                                    }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: popout.spawnMode = modelData.id
+                                    }
+                                }
+                            }
+                        }
+
+                        Flow {
+                            visible: ((root.fleet.launch && root.fleet.launch.machines) || []).length > 1 && popout.spawnMode !== "tab"
+                            width: parent.width
+                            spacing: Theme.spacingXS
+
+                            Repeater {
+                                model: (root.fleet.launch && root.fleet.launch.machines) || ["local"]
+
+                                delegate: StyledRect {
+                                    required property string modelData
+                                    readonly property bool activeHost: popout.spawnMachine === modelData
+                                    height: hostLbl.implicitHeight + Theme.spacingXXS * 2
+                                    width: hostLbl.implicitWidth + Theme.spacingS * 2
+                                    radius: Theme.cornerRadiusFull
+                                    color: activeHost ? Theme.withAlpha(Theme.primary, 0.22) : Theme.surfaceContainer
+                                    border.width: activeHost ? Theme.outlineWidth : 0
+                                    border.color: activeHost ? Theme.primary : "transparent"
+
+                                    StyledText {
+                                        id: hostLbl
+                                        anchors.centerIn: parent
+                                        text: modelData
+                                        font.pixelSize: Theme.fontSizeSmall
+                                        color: activeHost ? Theme.primary : Theme.surfaceText
+                                    }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: popout.spawnMachine = modelData
+                                    }
+                                }
+                            }
+                        }
+
+                        Flow {
+                            width: parent.width
+                            spacing: Theme.spacingXS
+
+                            Repeater {
+                                model: (root.fleet.launch && root.fleet.launch.agents) || []
+
+                                delegate: StyledRect {
+                                    required property var modelData
+                                    required property int index
+                                    readonly property bool activeAg: popout.spawnAgentIndex === index
+                                    height: agPresetLbl.implicitHeight + Theme.spacingXXS * 2
+                                    width: agPresetLbl.implicitWidth + Theme.spacingS * 2
+                                    radius: Theme.cornerRadiusFull
+                                    color: activeAg ? Theme.primary : Theme.surfaceContainer
+
+                                    StyledText {
+                                        id: agPresetLbl
+                                        anchors.centerIn: parent
+                                        text: modelData.label || modelData.key
+                                        font.pixelSize: Theme.fontSizeSmall
+                                        color: activeAg ? Theme.onPrimary : Theme.surfaceText
+                                    }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: popout.spawnAgentIndex = index
+                                    }
+                                }
+                            }
+                        }
+
+                        Row {
+                            width: parent.width
+                            spacing: Theme.spacingXS
+
+                            StyledRect {
+                                width: Math.round((parent.width - launchConfirmBtn.width - Theme.spacingXS * 2) * 0.42)
+                                height: launchConfirmBtn.height
+                                radius: Theme.cornerRadiusSmall
+                                color: Theme.surfaceContainer
+                                border.width: folderInput.activeFocus ? Theme.outlineWidth : 0
+                                border.color: Theme.primary
+
+                                TextInput {
+                                    id: folderInput
+                                    anchors.fill: parent
+                                    anchors.leftMargin: Theme.spacingS
+                                    anchors.rightMargin: Theme.spacingS
+                                    verticalAlignment: TextInput.AlignVCenter
+                                    clip: true
+                                    text: popout.spawnFolder
+                                    color: Theme.surfaceText
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    onTextChanged: popout.spawnFolder = text
+                                }
+                            }
+
+                            StyledRect {
+                                width: parent.width - Math.round((parent.width - launchConfirmBtn.width - Theme.spacingXS * 2) * 0.42) - launchConfirmBtn.width - Theme.spacingXS * 2
+                                height: launchConfirmBtn.height
+                                radius: Theme.cornerRadiusSmall
+                                color: Theme.surfaceContainer
+                                border.width: taskInput.activeFocus ? Theme.outlineWidth : 0
+                                border.color: Theme.primary
+
+                                StyledText {
+                                    anchors.left: parent.left
+                                    anchors.leftMargin: Theme.spacingS
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    visible: taskInput.text.length === 0
+                                    text: I18n.trFor("duxHerdrFleet", "Optional name or prompt…")
+                                    color: Theme.surfaceVariantText
+                                    font.pixelSize: Theme.fontSizeSmall
+                                }
+
+                                TextInput {
+                                    id: taskInput
+                                    anchors.fill: parent
+                                    anchors.leftMargin: Theme.spacingS
+                                    anchors.rightMargin: Theme.spacingS
+                                    verticalAlignment: TextInput.AlignVCenter
+                                    clip: true
+                                    color: Theme.surfaceText
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    onAccepted: launchConfirmMouse.triggerLaunch()
+                                }
+                            }
+
+                            StyledRect {
+                                id: launchConfirmBtn
+                                height: launchConfirmLbl.implicitHeight + Theme.spacingS * 2
+                                width: launchConfirmLbl.implicitWidth + Theme.spacingM * 2
+                                radius: Theme.cornerRadiusSmall
+                                color: Theme.primary
+
+                                StyledText {
+                                    id: launchConfirmLbl
+                                    anchors.centerIn: parent
+                                    text: I18n.trFor("duxHerdrFleet", "Start")
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    font.weight: Font.Bold
+                                    color: Theme.onPrimary
+                                }
+
+                                MouseArea {
+                                    id: launchConfirmMouse
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    function triggerLaunch() {
+                                        var presets = (root.fleet.launch && root.fleet.launch.agents) || [];
+                                        var chosen = presets.length > popout.spawnAgentIndex ? presets[popout.spawnAgentIndex] : { argv: [] };
+                                        var promptText = taskInput.text.trim();
+                                        taskInput.text = "";
+                                        if (popout.parentPopout)
+                                            root.fleetPopout = popout.parentPopout;
+                                        root.spawnNew(
+                                            popout.spawnMode,
+                                            popout.spawnMode === "tab" ? "local" : popout.spawnMachine,
+                                            chosen.argv || [],
+                                            popout.spawnFolder,
+                                            "",
+                                            promptText
+                                        );
+                                    }
+                                    onClicked: triggerLaunch()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ── 4. Machine Filter Chips ──
                 Flow {
-                    id: chipsFlow
                     visible: root.machines.length > 1
                     width: parent.width
                     spacing: Theme.spacingXS
 
-                    // "All" chip
                     StyledRect {
-                        height: allChipText.implicitHeight + Theme.spacingXS * 2
-                        width: allChipText.implicitWidth + Theme.spacingM * 2
+                        height: allChipLbl.implicitHeight + Theme.spacingXS * 2
+                        width: allChipLbl.implicitWidth + Theme.spacingM * 2
                         radius: Theme.cornerRadiusFull
-                        color: root.selectedMachine === "all" ? Theme.primary : Theme.surfaceContainer
+                        color: root.selectedMachine === "all"
+                            ? Theme.primary
+                            : (allChipMouse.containsMouse ? Theme.surfaceContainerHighest : Theme.surfaceContainer)
 
                         StyledText {
-                            id: allChipText
+                            id: allChipLbl
                             anchors.centerIn: parent
-                            text: I18n.trFor("duxHerdrFleet", "All (%1)").arg(root.totals.agents || 0)
+                            text: I18n.trFor("duxHerdrFleet", "All")
                             font.pixelSize: Theme.fontSizeSmall
                             font.weight: root.selectedMachine === "all" ? Font.Medium : Font.Normal
                             color: root.selectedMachine === "all" ? Theme.onPrimary : Theme.surfaceText
                         }
 
                         MouseArea {
+                            id: allChipMouse
                             anchors.fill: parent
+                            hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             onClicked: sharedSelectedMachine.set("all")
                         }
@@ -921,16 +1599,21 @@ PluginComponent {
                         model: root.machines
 
                         delegate: StyledRect {
+                            id: mChip
+                            required property var modelData
                             readonly property bool isSelected: root.selectedMachine === modelData.id
                             readonly property int mBlocked: (modelData.counts && modelData.counts.blocked) || 0
+                            readonly property int mDone: (modelData.counts && modelData.counts.done) || 0
                             readonly property int mWorking: (modelData.counts && modelData.counts.working) || 0
-                            readonly property int mTotal: (modelData.counts && modelData.counts.total) || 0
+                            readonly property int mIdle: (modelData.counts && modelData.counts.idle) || 0
 
                             height: mChipRow.implicitHeight + Theme.spacingXS * 2
                             width: mChipRow.implicitWidth + Theme.spacingM * 2
                             radius: Theme.cornerRadiusFull
-                            color: isSelected ? Theme.primary : Theme.surfaceContainer
-                            opacity: modelData.reachable ? 1.0 : 0.55
+                            color: isSelected
+                                ? Theme.primary
+                                : (mChipMouse.containsMouse ? Theme.surfaceContainerHighest : Theme.surfaceContainer)
+                            opacity: modelData.reachable ? 1.0 : 0.6
 
                             Row {
                                 id: mChipRow
@@ -938,285 +1621,912 @@ PluginComponent {
                                 spacing: Theme.spacingXS
 
                                 Rectangle {
-                                    width: Theme.spacingS
-                                    height: Theme.spacingS
+                                    width: Math.round(Theme.fontSizeSmall * 0.58)
+                                    height: width
                                     radius: Theme.cornerRadiusFull
                                     anchors.verticalCenter: parent.verticalCenter
-                                    visible: !modelData.reachable || mBlocked > 0 || mWorking > 0
-                                    color: !modelData.reachable ? Theme.outline : (mBlocked > 0 ? Theme.error : Theme.primary)
+                                    color: !mChip.modelData.reachable
+                                        ? Theme.error
+                                        : (mChip.mBlocked > 0
+                                            ? Theme.error
+                                            : (mChip.mDone > 0
+                                                ? Theme.success
+                                                : (mChip.mWorking > 0 ? Theme.primary : Theme.outline)))
                                 }
 
                                 StyledText {
-                                    text: (modelData.short_label || modelData.id) + " (" + mTotal + ")"
+                                    text: {
+                                        var name = mChip.modelData.short_label || mChip.modelData.id;
+                                        if (!mChip.modelData.reachable)
+                                            return name + " (" + I18n.trFor("duxHerdrFleet", "offline") + ")";
+                                        var active = mChip.mBlocked + mChip.mDone + mChip.mWorking;
+                                        if (active > 0)
+                                            return name + " (" + active + "/" + (active + mChip.mIdle) + ")";
+                                        return name + " (" + mChip.mIdle + ")";
+                                    }
                                     font.pixelSize: Theme.fontSizeSmall
-                                    font.weight: isSelected ? Font.Medium : Font.Normal
-                                    color: isSelected ? Theme.onPrimary : Theme.surfaceText
+                                    font.weight: mChip.isSelected ? Font.Medium : Font.Normal
+                                    color: mChip.isSelected ? Theme.onPrimary : Theme.surfaceText
                                     anchors.verticalCenter: parent.verticalCenter
                                 }
                             }
 
                             MouseArea {
+                                id: mChipMouse
                                 anchors.fill: parent
+                                hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: sharedSelectedMachine.set(isSelected ? "all" : modelData.id)
+                                onClicked: {
+                                    if (mChip.modelData.needs_login) {
+                                        root.openHerdrMachineSettings();
+                                        return;
+                                    }
+                                    sharedSelectedMachine.set(mChip.isSelected ? "all" : mChip.modelData.id);
+                                }
                             }
                         }
                     }
                 }
 
-                // ── Main Scrollable Tree: Machine -> Space -> Agents ──
+                // ── 5. Main Scrollable Agent Fleet ──
                 DFlickable {
                     id: fleetFlick
                     width: parent.width
-                    height: Math.min(Theme.menuMaxHeight, Math.max(Theme.listItemHeight * 3, treeColumn.implicitHeight))
+                    height: Math.min(Theme.menuMaxHeight, Math.max(Theme.listItemHeight * 3, fleetListCol.implicitHeight))
                     contentWidth: width
-                    contentHeight: treeColumn.implicitHeight
+                    contentHeight: fleetListCol.implicitHeight
                     clip: true
                     boundsBehavior: Flickable.StopAtBounds
 
                     Column {
-                        id: treeColumn
+                        id: fleetListCol
                         width: parent.width
-                        spacing: Theme.spacingM
+                        spacing: Theme.spacingS
 
                         StyledText {
+                            width: parent.width
                             visible: (root.totals.agents || 0) === 0 && !sharedRefreshing.value && !root.hasActiveFilter
-                            text: I18n.trFor("duxHerdrFleet", "No active agents across monitored machines")
+                            text: I18n.trFor("duxHerdrFleet", "No active agents reporting status yet. Start an agent with `+` or open Herdr.")
                             color: Theme.surfaceVariantText
-                            font.pixelSize: Theme.fontSizeMedium
+                            font.pixelSize: Theme.fontSizeSmall
+                            wrapMode: Text.WordWrap
                         }
 
                         StyledText {
+                            width: parent.width
                             visible: root.hasActiveFilter && root.matchingAgentCount === 0
                             text: root.searchQuery.length > 0
                                 ? I18n.trFor("duxHerdrFleet", "No agents match \"%1\"").arg(sharedSearchQuery.value || "")
-                                : I18n.trFor("duxHerdrFleet", "No %1 agents").arg(root.statusLabel(root.selectedStatus))
+                                : I18n.trFor("duxHerdrFleet", "No matching agents in this filter")
                             color: Theme.surfaceVariantText
-                            font.pixelSize: Theme.fontSizeMedium
+                            font.pixelSize: Theme.fontSizeSmall
                         }
 
                         Repeater {
-                            model: root.visibleMachines
+                            model: root.visibleGroups
 
                             delegate: Column {
-                                id: machineBlock
+                                id: groupBlock
                                 required property var modelData
-                                readonly property var visibleWorkspaces: root.filteredWorkspacesForMachine(machineBlock.modelData)
-                                width: treeColumn.width
-                                spacing: Theme.spacingXS
-                                visible: visibleWorkspaces.length > 0 || (!root.hasActiveFilter && (!modelData.reachable || root.selectedMachine === modelData.id))
+                                readonly property bool isFolded: root.isGroupFolded(modelData.id)
+                                readonly property bool isSpaceGroup: modelData.kind === "space"
+                                width: fleetListCol.width
+                                spacing: Theme.spacingXXS
 
-                                // Machine Header (shown when multiple machines exist or when local is unreachable)
                                 StyledRect {
-                                    visible: root.machines.length > 1 || !machineBlock.modelData.reachable
                                     width: parent.width
-                                    height: machineHeaderRow.implicitHeight + Theme.spacingS
-                                    radius: Theme.cornerRadius
-                                    color: Theme.withAlpha(Theme.primary, 0.10)
+                                    height: groupHdrRow.implicitHeight + Theme.spacingXS * 2
+                                    radius: Theme.cornerRadiusSmall
+                                    color: groupHdrMouse.containsMouse ? Theme.surfaceContainerHighest : "transparent"
 
                                     Row {
-                                        id: machineHeaderRow
+                                        id: groupHdrRow
                                         anchors.left: parent.left
                                         anchors.right: parent.right
                                         anchors.verticalCenter: parent.verticalCenter
-                                        anchors.margins: Theme.spacingS
+                                        anchors.leftMargin: Theme.spacingXS
+                                        anchors.rightMargin: Theme.spacingXS
                                         spacing: Theme.spacingXS
 
                                         DIcon {
-                                            name: root.machineIcon(machineBlock.modelData)
+                                            id: groupChevron
+                                            name: groupBlock.isFolded ? "chevron_right" : "expand_more"
                                             size: Theme.iconSizeSmall
-                                            color: machineBlock.modelData.reachable ? Theme.primary : Theme.error
+                                            color: Theme.surfaceVariantText
+                                            anchors.verticalCenter: parent.verticalCenter
+                                        }
+
+                                        DIcon {
+                                            visible: groupBlock.isSpaceGroup || groupBlock.modelData.kind === "pinned"
+                                            name: groupBlock.modelData.kind === "pinned"
+                                                ? "push_pin"
+                                                : (groupBlock.modelData.active ? "folder_open" : "folder")
+                                            size: Theme.iconSizeSmall
+                                            color: groupBlock.modelData.active ? Theme.primary : Theme.surfaceVariantText
                                             anchors.verticalCenter: parent.verticalCenter
                                         }
 
                                         StyledText {
-                                            text: machineBlock.modelData.label || machineBlock.modelData.id
+                                            text: root.sectionTitle(groupBlock.modelData)
                                             font.pixelSize: Theme.fontSizeSmall
                                             font.weight: Font.Bold
-                                            color: Theme.surfaceText
+                                            color: groupBlock.isSpaceGroup
+                                                ? (groupBlock.modelData.active ? Theme.primary : Theme.surfaceText)
+                                                : (groupBlock.modelData.status
+                                                    ? root.statusColor(groupBlock.modelData.status)
+                                                    : Theme.surfaceVariantText)
                                             anchors.verticalCenter: parent.verticalCenter
                                         }
 
-                                        StyledText {
-                                            text: machineBlock.modelData.reachable
-                                                ? I18n.trFor("duxHerdrFleet", "· %1 spaces · %2 agents").arg((machineBlock.modelData.workspaces || []).length).arg((machineBlock.modelData.counts && machineBlock.modelData.counts.total) || 0)
-                                                : I18n.trFor("duxHerdrFleet", "· offline")
-                                            font.pixelSize: Theme.fontSizeSmall
-                                            color: machineBlock.modelData.reachable ? Theme.surfaceVariantText : Theme.error
+                                        StyledRect {
+                                            visible: !!(groupBlock.isSpaceGroup && groupBlock.modelData.machine_short)
+                                            height: spHostLbl.implicitHeight + Theme.spacingXXS
+                                            width: spHostLbl.implicitWidth + Theme.spacingS
+                                            radius: Theme.cornerRadiusXS
+                                            color: Theme.surfaceContainer
                                             anchors.verticalCenter: parent.verticalCenter
+
+                                            StyledText {
+                                                id: spHostLbl
+                                                anchors.centerIn: parent
+                                                text: groupBlock.modelData.machine_short || ""
+                                                font.pixelSize: Theme.fontSizeSmall
+                                                color: Theme.surfaceVariantText
+                                            }
+                                        }
+
+                                        StyledText {
+                                            text: (groupBlock.modelData.visibleCount || 0).toString()
+                                            font.pixelSize: Theme.fontSizeSmall
+                                            color: Theme.surfaceVariantText
+                                            anchors.verticalCenter: parent.verticalCenter
+                                        }
+
+                                        Rectangle {
+                                            visible: groupBlock.isFolded && groupBlock.modelData.top_status !== "idle"
+                                            width: Math.round(Theme.fontSizeSmall * 0.58)
+                                            height: width
+                                            radius: Theme.cornerRadiusFull
+                                            color: root.statusColor(groupBlock.modelData.top_status)
+                                            anchors.verticalCenter: parent.verticalCenter
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        id: groupHdrMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: mouse => {
+                                            if (groupBlock.isSpaceGroup && mouse.x > groupChevron.width + Theme.spacingM) {
+                                                searchInput.focus = false;
+                                                if (popout.parentPopout)
+                                                    root.fleetPopout = popout.parentPopout;
+                                                root.focusSpaceGroup(groupBlock.modelData);
+                                            } else {
+                                                root.toggleGroupFold(groupBlock.modelData.id);
+                                            }
                                         }
                                     }
                                 }
 
-                                StyledText {
-                                    visible: !root.hasActiveFilter && machineBlock.modelData.reachable && (!machineBlock.modelData.workspaces || machineBlock.modelData.workspaces.length === 0) && root.selectedMachine === machineBlock.modelData.id
-                                    text: I18n.trFor("duxHerdrFleet", "No active agents on this machine")
-                                    color: Theme.surfaceVariantText
-                                    font.pixelSize: Theme.fontSizeSmall
-                                }
-
-                                // Workspaces inside this Machine
                                 Repeater {
-                                    model: machineBlock.visibleWorkspaces
+                                    model: groupBlock.isFolded ? [] : (groupBlock.modelData.visibleAgents || [])
 
                                     delegate: Column {
-                                        id: wsBlock
+                                        id: agentEntry
                                         required property var modelData
-                                        readonly property var visibleAgents: root.filteredAgentsForWorkspace(machineBlock.modelData, wsBlock.modelData)
-                                        width: machineBlock.width
-                                        spacing: Theme.spacingXS
+                                        readonly property bool isExpanded: root.expandedAddr === modelData.address
+                                        readonly property bool kidsFolded: root.isParentFolded(modelData.address)
+                                        readonly property bool isBlocked: modelData.agent_status === "blocked"
+                                        readonly property bool isDone: modelData.agent_status === "done"
+                                        readonly property bool isIdle: modelData.agent_status === "idle" && !modelData.focused
+                                        width: groupBlock.width
+                                        spacing: Theme.spacingXXS
 
-                                        // Space (Workspace) Subheader (clickable to focus space)
                                         StyledRect {
+                                            id: agentCard
                                             width: parent.width
-                                            height: wsHeaderRow.implicitHeight + Theme.spacingXS * 2
+                                            height: cardInnerCol.implicitHeight + Theme.spacingXS * 2
                                             radius: Theme.cornerRadiusSmall
-                                            color: wsMouse.containsMouse ? Theme.surfaceContainerHighest : "transparent"
+                                            color: agentEntry.isExpanded
+                                                ? Theme.surfaceContainerHigh
+                                                : (agentEntry.modelData.focused
+                                                    ? Theme.withAlpha(Theme.primary, 0.14)
+                                                    : (rowMainMouse.containsMouse ? Theme.surfaceContainerHighest : Theme.surfaceContainer))
+                                            border.width: (agentEntry.isBlocked || agentEntry.isExpanded) ? Theme.outlineWidth : 0
+                                            border.color: agentEntry.isBlocked
+                                                ? Theme.error
+                                                : (agentEntry.isExpanded ? Theme.withAlpha(Theme.primary, 0.5) : "transparent")
 
-                                            Row {
-                                                id: wsHeaderRow
+                                            Rectangle {
+                                                visible: agentEntry.isBlocked || (agentEntry.isDone && agentEntry.modelData.unseen)
+                                                width: Theme.spacingXXS
+                                                anchors.left: parent.left
+                                                anchors.top: parent.top
+                                                anchors.bottom: parent.bottom
+                                                anchors.topMargin: Theme.spacingXS
+                                                anchors.bottomMargin: Theme.spacingXS
+                                                radius: Theme.cornerRadiusFull
+                                                color: root.statusColor(agentEntry.modelData.agent_status)
+                                            }
+
+                                            MouseArea {
+                                                id: rowMainMouse
                                                 anchors.left: parent.left
                                                 anchors.right: parent.right
-                                                anchors.verticalCenter: parent.verticalCenter
+                                                anchors.top: parent.top
+                                                height: topAgentInfoCol.implicitHeight + Theme.spacingXS * 2
+                                                hoverEnabled: true
+                                                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: mouse => {
+                                                    if (mouse.button === Qt.RightButton) {
+                                                        root.toggleExpanded(agentEntry.modelData.address);
+                                                        return;
+                                                    }
+                                                    searchInput.focus = false;
+                                                    if (popout.parentPopout)
+                                                        root.fleetPopout = popout.parentPopout;
+                                                    root.focusAgent(agentEntry.modelData);
+                                                }
+                                            }
+
+                                            Column {
+                                                id: cardInnerCol
+                                                anchors.left: parent.left
+                                                anchors.right: parent.right
+                                                anchors.top: parent.top
+                                                anchors.margins: Theme.spacingXS
                                                 anchors.leftMargin: Theme.spacingS
                                                 anchors.rightMargin: Theme.spacingS
                                                 spacing: Theme.spacingXS
 
-                                                DIcon {
-                                                    id: wsFolderIcon
-                                                    name: wsBlock.modelData.focused ? "folder_open" : "folder"
-                                                    size: Theme.iconSizeSmall
-                                                    color: wsBlock.modelData.focused ? Theme.primary : Theme.surfaceVariantText
-                                                    anchors.verticalCenter: parent.verticalCenter
-                                                }
+                                                Column {
+                                                    id: topAgentInfoCol
+                                                    width: parent.width
+                                                    spacing: Theme.spacingXXS
 
-                                                StyledText {
-                                                    width: parent.width - wsFolderIcon.width - wsPaneCountText.implicitWidth - wsHeaderRow.spacing * 2
-                                                    elide: Text.ElideRight
-                                                    text: "[" + (wsBlock.modelData.number || "?") + "] " + (wsBlock.modelData.label || wsBlock.modelData.workspace_id)
-                                                    font.pixelSize: Theme.fontSizeSmall
-                                                    font.weight: Font.Medium
-                                                    color: wsBlock.modelData.focused ? Theme.primary : Theme.surfaceVariantText
-                                                    anchors.verticalCenter: parent.verticalCenter
-                                                }
+                                                    Row {
+                                                        id: primaryRow
+                                                        width: parent.width
+                                                        spacing: Theme.spacingXS
 
-                                                StyledText {
-                                                    id: wsPaneCountText
-                                                    text: (wsBlock.modelData.pane_count || 0) === 1 ? I18n.trFor("duxHerdrFleet", "1 pane") : I18n.trFor("duxHerdrFleet", "%1 panes").arg(wsBlock.modelData.pane_count || 0)
-                                                    font.pixelSize: Theme.fontSizeSmall
-                                                    color: Theme.surfaceVariantText
-                                                    opacity: 0.75
-                                                    anchors.verticalCenter: parent.verticalCenter
-                                                }
-                                            }
+                                                        Item {
+                                                            id: stGlyphBox
+                                                            width: Theme.iconSizeSmall
+                                                            height: Theme.iconSizeSmall
+                                                            anchors.verticalCenter: parent.verticalCenter
 
-                                            MouseArea {
-                                                id: wsMouse
-                                                anchors.fill: parent
-                                                hoverEnabled: true
-                                                cursorShape: Qt.PointingHandCursor
-                                                onClicked: {
-                                                    searchInput.focus = false;
-                                                    if (popout.parentPopout)
-                                                        root.fleetPopout = popout.parentPopout;
-                                                    root.focusWorkspace(machineBlock.modelData, wsBlock.modelData);
-                                                }
-                                            }
-                                        }
-
-                                        // Agents inside this Space
-                                        Repeater {
-                                            model: wsBlock.visibleAgents
-
-                                            delegate: StyledRect {
-                                                id: agentCard
-                                                required property var modelData
-                                                width: wsBlock.width
-                                                height: agentCol.implicitHeight + Theme.spacingS * 2
-                                                radius: Theme.cornerRadius
-                                                color: agentMouse.containsMouse ? Theme.surfaceContainerHighest : Theme.surfaceContainer
-                                                border.width: modelData.agent_status === "blocked" ? Theme.outlineWidth : 0
-                                                border.color: modelData.agent_status === "blocked" ? Theme.error : "transparent"
-
-                                                Row {
-                                                    id: agentRow
-                                                    anchors.left: parent.left
-                                                    anchors.right: parent.right
-                                                    anchors.verticalCenter: parent.verticalCenter
-                                                    anchors.margins: Theme.spacingS
-                                                    spacing: Theme.spacingS
-
-                                                    DIcon {
-                                                        id: statusIconItem
-                                                        name: root.statusIcon(agentCard.modelData.agent_status)
-                                                        color: root.statusColor(agentCard.modelData.agent_status)
-                                                        size: Theme.iconSizeSmall
-                                                        anchors.verticalCenter: parent.verticalCenter
-                                                    }
-
-                                                    Column {
-                                                        id: agentCol
-                                                        width: agentRow.width - statusIconItem.width - agentRow.spacing
-                                                        anchors.verticalCenter: parent.verticalCenter
-                                                        spacing: Theme.spacingXXS
-
-                                                        Row {
-                                                            width: parent.width
-                                                            spacing: Theme.spacingXS
-
-                                                            StyledRect {
-                                                                id: agentBadge
-                                                                height: badgeText.implicitHeight + Theme.spacingXXS * 2
-                                                                width: badgeText.implicitWidth + Theme.spacingS
-                                                                radius: Theme.cornerRadiusXS
-                                                                color: Theme.withAlpha(root.statusColor(agentCard.modelData.agent_status), 0.18)
-                                                                anchors.verticalCenter: parent.verticalCenter
-
-                                                                StyledText {
-                                                                    id: badgeText
-                                                                    anchors.centerIn: parent
-                                                                    text: (agentCard.modelData.agent || I18n.trFor("duxHerdrFleet", "agent")) + " · " + (agentCard.modelData.pane_id || "")
-                                                                    font.pixelSize: Theme.fontSizeSmall
-                                                                    font.weight: Font.Medium
-                                                                    color: root.statusColor(agentCard.modelData.agent_status)
-                                                                }
+                                                            DIcon {
+                                                                visible: agentEntry.modelData.agent_status === "blocked" || agentEntry.modelData.agent_status === "working"
+                                                                anchors.centerIn: parent
+                                                                name: root.statusIcon(agentEntry.modelData.agent_status)
+                                                                size: Theme.iconSizeSmall
+                                                                color: root.statusColor(agentEntry.modelData.agent_status)
                                                             }
 
+                                                            Rectangle {
+                                                                visible: agentEntry.modelData.agent_status === "done" || agentEntry.modelData.agent_status === "idle"
+                                                                anchors.centerIn: parent
+                                                                width: Math.round(Theme.fontSizeSmall * 0.62)
+                                                                height: width
+                                                                radius: Theme.cornerRadiusFull
+                                                                color: agentEntry.modelData.agent_status === "done"
+                                                                    ? Theme.success
+                                                                    : "transparent"
+                                                                border.width: agentEntry.modelData.agent_status === "idle" ? Theme.outlineWidth : 0
+                                                                border.color: Theme.surfaceVariantText
+                                                            }
+                                                        }
+
+                                                        StyledRect {
+                                                            id: agChip
+                                                            height: agChipLbl.implicitHeight + Theme.spacingXXS
+                                                            width: agChipLbl.implicitWidth + Theme.spacingS
+                                                            radius: Theme.cornerRadiusXS
+                                                            color: Theme.withAlpha(root.statusColor(agentEntry.modelData.agent_status), agentEntry.isIdle ? 0.10 : 0.18)
+                                                            anchors.verticalCenter: parent.verticalCenter
+
                                                             StyledText {
-                                                                width: parent.width - agentBadge.width - Theme.spacingS
-                                                                elide: Text.ElideRight
-                                                                text: agentCard.modelData.title || agentCard.modelData.agent
-                                                                color: Theme.surfaceText
+                                                                id: agChipLbl
+                                                                anchors.centerIn: parent
+                                                                text: agentEntry.modelData.agent || "agent"
                                                                 font.pixelSize: Theme.fontSizeSmall
                                                                 font.weight: Font.Medium
-                                                                anchors.verticalCenter: parent.verticalCenter
+                                                                color: agentEntry.isIdle
+                                                                    ? Theme.surfaceVariantText
+                                                                    : root.statusColor(agentEntry.modelData.agent_status)
                                                             }
                                                         }
 
                                                         StyledText {
-                                                            width: parent.width
-                                                            elide: Text.ElideMiddle
-                                                            text: {
-                                                                var parts = [];
-                                                                if (agentCard.modelData.subtitle)
-                                                                    parts.push(agentCard.modelData.subtitle);
-                                                                if (agentCard.modelData.cwd)
-                                                                    parts.push(agentCard.modelData.cwd);
-                                                                if (agentCard.modelData.context)
-                                                                    parts.push(agentCard.modelData.context);
-                                                                if (agentCard.modelData.limit)
-                                                                    parts.push(agentCard.modelData.limit);
-                                                                parts.push(root.statusLabel(agentCard.modelData.agent_status));
-                                                                return parts.join("  ·  ");
-                                                            }
-                                                            color: Theme.surfaceVariantText
+                                                            width: Math.max(
+                                                                Theme.spacingXL * 2,
+                                                                primaryRow.width
+                                                                    - stGlyphBox.width
+                                                                    - agChip.width
+                                                                    - trailingMetaRow.implicitWidth
+                                                                    - primaryRow.spacing * 3
+                                                            )
+                                                            elide: Text.ElideRight
+                                                            text: groupBlock.isSpaceGroup
+                                                                ? (agentEntry.modelData.space_view_title || agentEntry.modelData.title)
+                                                                : (agentEntry.modelData.title || agentEntry.modelData.agent)
                                                             font.pixelSize: Theme.fontSizeSmall
+                                                            font.weight: (agentEntry.isBlocked || agentEntry.isDone) ? Font.Bold : Font.Medium
+                                                            color: agentEntry.isIdle ? Theme.surfaceVariantText : Theme.surfaceText
+                                                            anchors.verticalCenter: parent.verticalCenter
+                                                        }
+
+                                                        Row {
+                                                            id: trailingMetaRow
+                                                            spacing: Theme.spacingXXS
+                                                            anchors.verticalCenter: parent.verticalCenter
+
+                                                            StyledRect {
+                                                                visible: root.kindLabel(agentEntry.modelData.status_kind).length > 0
+                                                                height: kindBadgeText.implicitHeight + Theme.spacingXXS
+                                                                width: kindBadgeText.implicitWidth + Theme.spacingXS * 2
+                                                                radius: Theme.cornerRadiusXS
+                                                                color: Theme.withAlpha(Theme.error, 0.2)
+                                                                anchors.verticalCenter: parent.verticalCenter
+
+                                                                StyledText {
+                                                                    id: kindBadgeText
+                                                                    anchors.centerIn: parent
+                                                                    text: root.kindLabel(agentEntry.modelData.status_kind)
+                                                                    font.pixelSize: Theme.fontSizeSmall
+                                                                    font.weight: Font.Bold
+                                                                    color: Theme.error
+                                                                }
+                                                            }
+
+                                                            StyledText {
+                                                                visible: !!agentEntry.modelData.machine_short && !groupBlock.isSpaceGroup
+                                                                text: agentEntry.modelData.machine_short || ""
+                                                                font.pixelSize: Theme.fontSizeSmall
+                                                                color: Theme.surfaceVariantText
+                                                                anchors.verticalCenter: parent.verticalCenter
+                                                            }
+
+                                                            StyledRect {
+                                                                visible: (agentEntry.modelData.sub_count || 0) > 0
+                                                                height: subFoldRow.implicitHeight + Theme.spacingXXS
+                                                                width: subFoldRow.implicitWidth + Theme.spacingXS * 2
+                                                                radius: Theme.cornerRadiusXS
+                                                                color: subFoldMouse.containsMouse ? Theme.surfaceContainerHighest : "transparent"
+                                                                anchors.verticalCenter: parent.verticalCenter
+
+                                                                Row {
+                                                                    id: subFoldRow
+                                                                    anchors.centerIn: parent
+                                                                    spacing: Theme.spacingXXS
+
+                                                                    DIcon {
+                                                                        name: agentEntry.kidsFolded ? "chevron_right" : "expand_more"
+                                                                        size: Theme.iconSizeSmall
+                                                                        color: agentEntry.kidsFolded && agentEntry.modelData.sub_top_status
+                                                                            ? root.statusColor(agentEntry.modelData.sub_top_status)
+                                                                            : Theme.surfaceVariantText
+                                                                        anchors.verticalCenter: parent.verticalCenter
+                                                                    }
+
+                                                                    StyledText {
+                                                                        text: (agentEntry.modelData.sub_count || 0).toString()
+                                                                        font.pixelSize: Theme.fontSizeSmall
+                                                                        color: Theme.surfaceVariantText
+                                                                        anchors.verticalCenter: parent.verticalCenter
+                                                                    }
+                                                                }
+
+                                                                MouseArea {
+                                                                    id: subFoldMouse
+                                                                    anchors.fill: parent
+                                                                    hoverEnabled: true
+                                                                    cursorShape: Qt.PointingHandCursor
+                                                                    onClicked: root.toggleParentFold(agentEntry.modelData.address)
+                                                                }
+                                                            }
+
+                                                            StyledRect {
+                                                                visible: rowMainMouse.containsMouse || pinHoverMouse.containsMouse || !!agentEntry.modelData.pinned
+                                                                width: Theme.iconSizeSmall + Theme.spacingXS
+                                                                height: width
+                                                                radius: Theme.cornerRadiusXS
+                                                                color: pinHoverMouse.containsMouse ? Theme.surfaceContainerHighest : "transparent"
+                                                                anchors.verticalCenter: parent.verticalCenter
+
+                                                                DIcon {
+                                                                    anchors.centerIn: parent
+                                                                    name: "push_pin"
+                                                                    filled: !!agentEntry.modelData.pinned
+                                                                    size: Theme.iconSizeSmall
+                                                                    color: agentEntry.modelData.pinned ? Theme.primary : Theme.surfaceVariantText
+                                                                }
+
+                                                                MouseArea {
+                                                                    id: pinHoverMouse
+                                                                    anchors.fill: parent
+                                                                    hoverEnabled: true
+                                                                    cursorShape: Qt.PointingHandCursor
+                                                                    onClicked: root.togglePin(agentEntry.modelData.address, !!agentEntry.modelData.pinned)
+                                                                }
+                                                            }
+
+                                                            StyledText {
+                                                                visible: !rowMainMouse.containsMouse && !pinHoverMouse.containsMouse && !agentEntry.modelData.pinned
+                                                                text: agentEntry.modelData.duration || ""
+                                                                font.pixelSize: Theme.fontSizeSmall
+                                                                color: Theme.surfaceVariantText
+                                                                anchors.verticalCenter: parent.verticalCenter
+                                                            }
+
+                                                            StyledRect {
+                                                                width: Theme.iconSizeSmall + Theme.spacingXS
+                                                                height: width
+                                                                radius: Theme.cornerRadiusXS
+                                                                color: agentEntry.isExpanded
+                                                                    ? Theme.withAlpha(Theme.primary, 0.22)
+                                                                    : (triageBtnMouse.containsMouse ? Theme.surfaceContainerHighest : "transparent")
+                                                                anchors.verticalCenter: parent.verticalCenter
+
+                                                                DIcon {
+                                                                    anchors.centerIn: parent
+                                                                    name: agentEntry.isExpanded ? "expand_less" : "terminal"
+                                                                    size: Theme.iconSizeSmall
+                                                                    color: agentEntry.isExpanded ? Theme.primary : Theme.surfaceVariantText
+                                                                }
+
+                                                                MouseArea {
+                                                                    id: triageBtnMouse
+                                                                    anchors.fill: parent
+                                                                    hoverEnabled: true
+                                                                    cursorShape: Qt.PointingHandCursor
+                                                                    onClicked: root.toggleExpanded(agentEntry.modelData.address)
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+
+                                                    Row {
+                                                        visible: (!!agentEntry.modelData.msg && (!agentEntry.isIdle || agentEntry.isExpanded))
+                                                            || (agentEntry.modelData.progress !== null && agentEntry.modelData.progress !== undefined)
+                                                        width: parent.width
+                                                        spacing: Theme.spacingS
+
+                                                        StyledText {
+                                                            visible: !!agentEntry.modelData.msg
+                                                            width: (agentEntry.modelData.progress !== null && agentEntry.modelData.progress !== undefined)
+                                                                ? (parent.width - progBarBox.width - Theme.spacingS)
+                                                                : parent.width
+                                                            elide: Text.ElideRight
+                                                            text: agentEntry.modelData.msg || ""
+                                                            font.pixelSize: Theme.fontSizeSmall
+                                                            color: Theme.surfaceVariantText
+                                                            anchors.verticalCenter: parent.verticalCenter
+                                                        }
+
+                                                        Row {
+                                                            id: progBarBox
+                                                            visible: agentEntry.modelData.progress !== null && agentEntry.modelData.progress !== undefined
+                                                            spacing: Theme.spacingXXS
+                                                            anchors.verticalCenter: parent.verticalCenter
+
+                                                            Rectangle {
+                                                                width: Theme.spacingXL * 2
+                                                                height: Theme.spacingXS
+                                                                radius: Theme.cornerRadiusFull
+                                                                color: Theme.surfaceContainerHighest
+                                                                anchors.verticalCenter: parent.verticalCenter
+
+                                                                Rectangle {
+                                                                    width: parent.width * Math.max(0, Math.min(100, Number(agentEntry.modelData.progress || 0))) / 100
+                                                                    height: parent.height
+                                                                    radius: Theme.cornerRadiusFull
+                                                                    color: root.statusColor(agentEntry.modelData.agent_status)
+                                                                }
+                                                            }
+
+                                                            StyledText {
+                                                                text: (agentEntry.modelData.progress || 0) + "%"
+                                                                font.pixelSize: Theme.fontSizeSmall
+                                                                color: Theme.surfaceVariantText
+                                                                anchors.verticalCenter: parent.verticalCenter
+                                                            }
                                                         }
                                                     }
                                                 }
 
+                                                // ── Inline Triage Drawer (`hc read`, `hc send`, `interrupt`, `peek`, `kill`) ──
+                                                Column {
+                                                    visible: agentEntry.isExpanded
+                                                    width: parent.width
+                                                    spacing: Theme.spacingXS
+
+                                                    Row {
+                                                        width: parent.width
+                                                        spacing: Theme.spacingXS
+
+                                                        StyledText {
+                                                            width: parent.width - previewReloadBtn.width - Theme.spacingXS
+                                                            elide: Text.ElideMiddle
+                                                            text: {
+                                                                var meta = [agentEntry.modelData.address];
+                                                                if (agentEntry.modelData.cwd)
+                                                                    meta.push(agentEntry.modelData.cwd);
+                                                                if (agentEntry.modelData.turn)
+                                                                    meta.push(I18n.trFor("duxHerdrFleet", "turn %1").arg(agentEntry.modelData.turn));
+                                                                if ((agentEntry.modelData.tags || []).length > 0)
+                                                                    meta.push(agentEntry.modelData.tags.join(" · "));
+                                                                return meta.join("  ·  ");
+                                                            }
+                                                            font.pixelSize: Theme.fontSizeSmall
+                                                            color: Theme.surfaceVariantText
+                                                            anchors.verticalCenter: parent.verticalCenter
+                                                        }
+
+                                                        StyledRect {
+                                                            id: previewReloadBtn
+                                                            width: Theme.iconSizeSmall + Theme.spacingXS
+                                                            height: width
+                                                            radius: Theme.cornerRadiusXS
+                                                            color: previewReloadMouse.containsMouse ? Theme.surfaceContainerHighest : "transparent"
+
+                                                            DIcon {
+                                                                anchors.centerIn: parent
+                                                                name: "refresh"
+                                                                size: Theme.iconSizeSmall
+                                                                color: root.previewLoading ? Theme.primary : Theme.surfaceVariantText
+                                                            }
+
+                                                            MouseArea {
+                                                                id: previewReloadMouse
+                                                                anchors.fill: parent
+                                                                hoverEnabled: true
+                                                                cursorShape: Qt.PointingHandCursor
+                                                                onClicked: root.readTerminalPreview(agentEntry.modelData.address)
+                                                            }
+                                                        }
+                                                    }
+
+                                                    StyledRect {
+                                                        width: parent.width
+                                                        height: Math.min(Theme.listItemHeight * 3, Math.max(Theme.listItemHeight, termPreviewText.implicitHeight + Theme.spacingS * 2))
+                                                        radius: Theme.cornerRadiusSmall
+                                                        color: Theme.surface
+                                                        border.width: Theme.outlineWidth
+                                                        border.color: Theme.withAlpha(Theme.outline, 0.35)
+                                                        clip: true
+
+                                                        DFlickable {
+                                                            anchors.fill: parent
+                                                            anchors.margins: Theme.spacingS
+                                                            contentWidth: width
+                                                            contentHeight: termPreviewText.implicitHeight
+                                                            clip: true
+
+                                                            StyledText {
+                                                                id: termPreviewText
+                                                                width: parent.width
+                                                                text: root.previewLoading && !root.previewText
+                                                                    ? I18n.trFor("duxHerdrFleet", "Reading terminal screen…")
+                                                                    : (root.previewText || I18n.trFor("duxHerdrFleet", "(Empty terminal screen)"))
+                                                                font.family: Theme.monoFontFamily
+                                                                font.pixelSize: Theme.fontSizeSmall
+                                                                color: Theme.surfaceText
+                                                                wrapMode: Text.WrapAnywhere
+                                                            }
+                                                        }
+                                                    }
+
+                                                    Row {
+                                                        width: parent.width
+                                                        spacing: Theme.spacingXS
+
+                                                        StyledRect {
+                                                            width: parent.width - replySendBtn.width - Theme.spacingXS
+                                                            height: replySendBtn.height
+                                                            radius: Theme.cornerRadiusSmall
+                                                            color: Theme.surface
+                                                            border.width: replyInput.activeFocus ? Theme.outlineWidth : 0
+                                                            border.color: Theme.primary
+
+                                                            StyledText {
+                                                                anchors.left: parent.left
+                                                                anchors.leftMargin: Theme.spacingS
+                                                                anchors.verticalCenter: parent.verticalCenter
+                                                                visible: replyInput.text.length === 0
+                                                                text: agentEntry.isBlocked
+                                                                    ? I18n.trFor("duxHerdrFleet", "Answer blocked prompt (Enter sends)…")
+                                                                    : I18n.trFor("duxHerdrFleet", "Send reply or instruction…")
+                                                                color: Theme.surfaceVariantText
+                                                                font.pixelSize: Theme.fontSizeSmall
+                                                            }
+
+                                                            TextInput {
+                                                                id: replyInput
+                                                                anchors.fill: parent
+                                                                anchors.leftMargin: Theme.spacingS
+                                                                anchors.rightMargin: Theme.spacingS
+                                                                verticalAlignment: TextInput.AlignVCenter
+                                                                clip: true
+                                                                color: Theme.surfaceText
+                                                                font.pixelSize: Theme.fontSizeSmall
+                                                                onAccepted: replySendMouse.submitReply()
+                                                            }
+                                                        }
+
+                                                        StyledRect {
+                                                            id: replySendBtn
+                                                            height: sendBtnLbl.implicitHeight + Theme.spacingXS * 2
+                                                            width: sendBtnLbl.implicitWidth + Theme.spacingM * 2
+                                                            radius: Theme.cornerRadiusSmall
+                                                            color: replyInput.text.trim().length > 0 ? Theme.primary : Theme.surfaceContainer
+                                                            opacity: root.triageSending ? 0.6 : 1.0
+
+                                                            StyledText {
+                                                                id: sendBtnLbl
+                                                                anchors.centerIn: parent
+                                                                text: root.triageSending
+                                                                    ? I18n.trFor("duxHerdrFleet", "Sending…")
+                                                                    : I18n.trFor("duxHerdrFleet", "Send")
+                                                                font.pixelSize: Theme.fontSizeSmall
+                                                                font.weight: Font.Medium
+                                                                color: replyInput.text.trim().length > 0 ? Theme.onPrimary : Theme.surfaceVariantText
+                                                            }
+
+                                                            MouseArea {
+                                                                id: replySendMouse
+                                                                anchors.fill: parent
+                                                                cursorShape: Qt.PointingHandCursor
+                                                                function submitReply() {
+                                                                    var payload = replyInput.text.trim();
+                                                                    if (!payload)
+                                                                        return;
+                                                                    root.sendQuickReply(
+                                                                        agentEntry.modelData.address,
+                                                                        payload,
+                                                                        agentEntry.isBlocked,
+                                                                        (ok, err) => {
+                                                                            if (ok) {
+                                                                                replyInput.text = "";
+                                                                                root.triageStatusMsg = I18n.trFor("duxHerdrFleet", "Sent to %1").arg(agentEntry.modelData.address);
+                                                                            } else if (err) {
+                                                                                root.triageStatusMsg = err;
+                                                                            }
+                                                                        }
+                                                                    );
+                                                                }
+                                                                onClicked: submitReply()
+                                                            }
+                                                        }
+                                                    }
+
+                                                    StyledText {
+                                                        visible: root.triageStatusMsg.length > 0
+                                                        text: root.triageStatusMsg
+                                                        font.pixelSize: Theme.fontSizeSmall
+                                                        color: Theme.primary
+                                                    }
+
+                                                    Flow {
+                                                        width: parent.width
+                                                        spacing: Theme.spacingXS
+
+                                                        StyledRect {
+                                                            height: actOpenRow.implicitHeight + Theme.spacingXXS * 2
+                                                            width: actOpenRow.implicitWidth + Theme.spacingS * 2
+                                                            radius: Theme.cornerRadiusSmall
+                                                            color: Theme.withAlpha(Theme.primary, 0.18)
+
+                                                            Row {
+                                                                id: actOpenRow
+                                                                anchors.centerIn: parent
+                                                                spacing: Theme.spacingXXS
+
+                                                                DIcon {
+                                                                    name: "open_in_new"
+                                                                    size: Theme.iconSizeSmall
+                                                                    color: Theme.primary
+                                                                    anchors.verticalCenter: parent.verticalCenter
+                                                                }
+                                                                StyledText {
+                                                                    text: I18n.trFor("duxHerdrFleet", "Focus")
+                                                                    font.pixelSize: Theme.fontSizeSmall
+                                                                    font.weight: Font.Medium
+                                                                    color: Theme.primary
+                                                                    anchors.verticalCenter: parent.verticalCenter
+                                                                }
+                                                            }
+
+                                                            MouseArea {
+                                                                anchors.fill: parent
+                                                                cursorShape: Qt.PointingHandCursor
+                                                                onClicked: {
+                                                                    if (popout.parentPopout)
+                                                                        root.fleetPopout = popout.parentPopout;
+                                                                    root.focusAgent(agentEntry.modelData);
+                                                                }
+                                                            }
+                                                        }
+
+                                                        StyledRect {
+                                                            height: actPeekRow.implicitHeight + Theme.spacingXXS * 2
+                                                            width: actPeekRow.implicitWidth + Theme.spacingS * 2
+                                                            radius: Theme.cornerRadiusSmall
+                                                            color: Theme.surfaceContainer
+
+                                                            Row {
+                                                                id: actPeekRow
+                                                                anchors.centerIn: parent
+                                                                spacing: Theme.spacingXXS
+
+                                                                DIcon {
+                                                                    name: "visibility"
+                                                                    size: Theme.iconSizeSmall
+                                                                    color: Theme.surfaceText
+                                                                    anchors.verticalCenter: parent.verticalCenter
+                                                                }
+                                                                StyledText {
+                                                                    text: I18n.trFor("duxHerdrFleet", "Peek")
+                                                                    font.pixelSize: Theme.fontSizeSmall
+                                                                    color: Theme.surfaceText
+                                                                    anchors.verticalCenter: parent.verticalCenter
+                                                                }
+                                                            }
+
+                                                            MouseArea {
+                                                                anchors.fill: parent
+                                                                cursorShape: Qt.PointingHandCursor
+                                                                onClicked: {
+                                                                    if (popout.parentPopout)
+                                                                        root.fleetPopout = popout.parentPopout;
+                                                                    root.peekTerminal(agentEntry.modelData.address);
+                                                                }
+                                                            }
+                                                        }
+
+                                                        StyledRect {
+                                                            visible: agentEntry.modelData.agent_status === "working" || agentEntry.isBlocked
+                                                            height: actIntRow.implicitHeight + Theme.spacingXXS * 2
+                                                            width: actIntRow.implicitWidth + Theme.spacingS * 2
+                                                            radius: Theme.cornerRadiusSmall
+                                                            color: Theme.surfaceContainer
+
+                                                            Row {
+                                                                id: actIntRow
+                                                                anchors.centerIn: parent
+                                                                spacing: Theme.spacingXXS
+
+                                                                DIcon {
+                                                                    name: "stop_circle"
+                                                                    size: Theme.iconSizeSmall
+                                                                    color: Theme.warning
+                                                                    anchors.verticalCenter: parent.verticalCenter
+                                                                }
+                                                                StyledText {
+                                                                    text: I18n.trFor("duxHerdrFleet", "Interrupt")
+                                                                    font.pixelSize: Theme.fontSizeSmall
+                                                                    color: Theme.surfaceText
+                                                                    anchors.verticalCenter: parent.verticalCenter
+                                                                }
+                                                            }
+
+                                                            MouseArea {
+                                                                anchors.fill: parent
+                                                                cursorShape: Qt.PointingHandCursor
+                                                                onClicked: root.interruptAgent(agentEntry.modelData.address)
+                                                            }
+                                                        }
+
+                                                        StyledRect {
+                                                            readonly property bool confirming: root.confirmKillAddr === agentEntry.modelData.address
+                                                            height: actKillRow.implicitHeight + Theme.spacingXXS * 2
+                                                            width: actKillRow.implicitWidth + Theme.spacingS * 2
+                                                            radius: Theme.cornerRadiusSmall
+                                                            color: confirming ? Theme.withAlpha(Theme.error, 0.24) : Theme.surfaceContainer
+
+                                                            Row {
+                                                                id: actKillRow
+                                                                anchors.centerIn: parent
+                                                                spacing: Theme.spacingXXS
+
+                                                                DIcon {
+                                                                    name: "close"
+                                                                    size: Theme.iconSizeSmall
+                                                                    color: Theme.error
+                                                                    anchors.verticalCenter: parent.verticalCenter
+                                                                }
+                                                                StyledText {
+                                                                    text: root.confirmKillAddr === agentEntry.modelData.address
+                                                                        ? I18n.trFor("duxHerdrFleet", "Confirm kill?")
+                                                                        : I18n.trFor("duxHerdrFleet", "Kill")
+                                                                    font.pixelSize: Theme.fontSizeSmall
+                                                                    font.weight: root.confirmKillAddr === agentEntry.modelData.address ? Font.Bold : Font.Normal
+                                                                    color: Theme.error
+                                                                    anchors.verticalCenter: parent.verticalCenter
+                                                                }
+                                                            }
+
+                                                            MouseArea {
+                                                                anchors.fill: parent
+                                                                cursorShape: Qt.PointingHandCursor
+                                                                onClicked: root.killTerminal(agentEntry.modelData.address)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Repeater {
+                                            model: agentEntry.kidsFolded ? [] : (agentEntry.modelData.sub_agents || [])
+
+                                            delegate: StyledRect {
+                                                id: subCard
+                                                required property var modelData
+                                                width: agentEntry.width
+                                                height: subRowInner.implicitHeight + Theme.spacingXXS * 2
+                                                radius: Theme.cornerRadiusSmall
+                                                color: subRowMouse.containsMouse ? Theme.surfaceContainerHighest : "transparent"
+
+                                                Row {
+                                                    id: subRowInner
+                                                    anchors.left: parent.left
+                                                    anchors.right: parent.right
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    anchors.leftMargin: Theme.spacingM
+                                                    anchors.rightMargin: Theme.spacingS
+                                                    spacing: Theme.spacingXS
+
+                                                    StyledText {
+                                                        text: subCard.modelData.tree_prefix || "└─ "
+                                                        font.family: Theme.monoFontFamily
+                                                        font.pixelSize: Theme.fontSizeSmall
+                                                        color: Theme.outline
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                    }
+
+                                                    StyledText {
+                                                        text: subCard.modelData.agent || ""
+                                                        font.pixelSize: Theme.fontSizeSmall
+                                                        font.weight: Font.Medium
+                                                        color: Theme.surfaceVariantText
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                    }
+
+                                                    StyledText {
+                                                        width: Math.max(Theme.spacingXL, subRowInner.width - Theme.spacingXL * 4)
+                                                        elide: Text.ElideRight
+                                                        text: subCard.modelData.title || subCard.modelData.address
+                                                        font.pixelSize: Theme.fontSizeSmall
+                                                        color: subCard.modelData.agent_status === "idle" ? Theme.surfaceVariantText : Theme.surfaceText
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                    }
+
+                                                    StyledText {
+                                                        text: subCard.modelData.duration || ""
+                                                        font.pixelSize: Theme.fontSizeSmall
+                                                        color: Theme.surfaceVariantText
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                    }
+
+                                                    Rectangle {
+                                                        width: Math.round(Theme.fontSizeSmall * 0.56)
+                                                        height: width
+                                                        radius: Theme.cornerRadiusFull
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        color: subCard.modelData.agent_status === "idle"
+                                                            ? "transparent"
+                                                            : root.statusColor(subCard.modelData.agent_status)
+                                                        border.width: subCard.modelData.agent_status === "idle" ? Theme.outlineWidth : 0
+                                                        border.color: Theme.surfaceVariantText
+                                                    }
+                                                }
+
                                                 MouseArea {
-                                                    id: agentMouse
+                                                    id: subRowMouse
                                                     anchors.fill: parent
                                                     hoverEnabled: true
                                                     cursorShape: Qt.PointingHandCursor
@@ -1224,9 +2534,285 @@ PluginComponent {
                                                         searchInput.focus = false;
                                                         if (popout.parentPopout)
                                                             root.fleetPopout = popout.parentPopout;
-                                                        root.focusAgent(agentCard.modelData);
+                                                        root.focusSubAgent(subCard.modelData);
                                                     }
                                                 }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ── 6. Headless Background Terminals ──
+                        Column {
+                            visible: ((root.fleet.headless || []).length > 0) && !root.hasActiveFilter
+                            width: parent.width
+                            spacing: Theme.spacingXXS
+
+                            StyledRect {
+                                width: parent.width
+                                height: hlHdrRow.implicitHeight + Theme.spacingXS * 2
+                                radius: Theme.cornerRadiusSmall
+                                color: hlHdrMouse.containsMouse ? Theme.surfaceContainerHighest : "transparent"
+
+                                Row {
+                                    id: hlHdrRow
+                                    anchors.left: parent.left
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    anchors.leftMargin: Theme.spacingXS
+                                    spacing: Theme.spacingXS
+
+                                    DIcon {
+                                        name: root.showHeadlessSection ? "expand_more" : "chevron_right"
+                                        size: Theme.iconSizeSmall
+                                        color: Theme.surfaceVariantText
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+
+                                    StyledText {
+                                        text: I18n.trFor("duxHerdrFleet", "Headless background (%1)").arg((root.fleet.headless || []).length)
+                                        font.pixelSize: Theme.fontSizeSmall
+                                        font.weight: Font.Medium
+                                        color: Theme.surfaceVariantText
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                }
+
+                                MouseArea {
+                                    id: hlHdrMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.showHeadlessSection = !root.showHeadlessSection
+                                }
+                            }
+
+                            Repeater {
+                                model: root.showHeadlessSection ? (root.fleet.headless || []) : []
+
+                                delegate: StyledRect {
+                                    id: hlItem
+                                    required property var modelData
+                                    width: fleetListCol.width
+                                    height: hlRow.implicitHeight + Theme.spacingXS * 2
+                                    radius: Theme.cornerRadiusSmall
+                                    color: Theme.surfaceContainer
+
+                                    Row {
+                                        id: hlRow
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        anchors.leftMargin: Theme.spacingS
+                                        anchors.rightMargin: Theme.spacingS
+                                        spacing: Theme.spacingXS
+
+                                        StyledText {
+                                            width: parent.width - hlKeepBtn.width - hlKillBtn.width - Theme.spacingXS * 3
+                                            elide: Text.ElideRight
+                                            text: (hlItem.modelData.address || "") + " · " + (hlItem.modelData.title || "")
+                                            font.pixelSize: Theme.fontSizeSmall
+                                            color: Theme.surfaceText
+                                            anchors.verticalCenter: parent.verticalCenter
+                                        }
+
+                                        StyledRect {
+                                            id: hlKeepBtn
+                                            height: hlKeepLbl.implicitHeight + Theme.spacingXXS * 2
+                                            width: hlKeepLbl.implicitWidth + Theme.spacingS * 2
+                                            radius: Theme.cornerRadiusXS
+                                            color: Theme.withAlpha(Theme.primary, 0.18)
+                                            anchors.verticalCenter: parent.verticalCenter
+
+                                            StyledText {
+                                                id: hlKeepLbl
+                                                anchors.centerIn: parent
+                                                text: I18n.trFor("duxHerdrFleet", "Open pane")
+                                                font.pixelSize: Theme.fontSizeSmall
+                                                color: Theme.primary
+                                            }
+
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: {
+                                                    if (popout.parentPopout)
+                                                        root.fleetPopout = popout.parentPopout;
+                                                    root.keepHeadlessAsPane(hlItem.modelData.address);
+                                                }
+                                            }
+                                        }
+
+                                        StyledRect {
+                                            id: hlKillBtn
+                                            width: Theme.iconSizeSmall + Theme.spacingXS
+                                            height: width
+                                            radius: Theme.cornerRadiusXS
+                                            color: "transparent"
+                                            anchors.verticalCenter: parent.verticalCenter
+
+                                            DIcon {
+                                                anchors.centerIn: parent
+                                                name: "close"
+                                                size: Theme.iconSizeSmall
+                                                color: Theme.error
+                                            }
+
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: root.killTerminal(hlItem.modelData.address)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ── 7. Recent Finished Terminals ──
+                        Column {
+                            visible: (root.totals.finished || 0) > 0 && !root.hasActiveFilter
+                            width: parent.width
+                            spacing: Theme.spacingXXS
+
+                            StyledRect {
+                                width: parent.width
+                                height: finHdrRow.implicitHeight + Theme.spacingXS * 2
+                                radius: Theme.cornerRadiusSmall
+                                color: finHdrMouse.containsMouse ? Theme.surfaceContainerHighest : "transparent"
+
+                                Row {
+                                    id: finHdrRow
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    anchors.leftMargin: Theme.spacingXS
+                                    anchors.rightMargin: Theme.spacingXS
+                                    spacing: Theme.spacingXS
+
+                                    DIcon {
+                                        name: root.showFinishedSection ? "expand_more" : "chevron_right"
+                                        size: Theme.iconSizeSmall
+                                        color: Theme.surfaceVariantText
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+
+                                    StyledText {
+                                        width: parent.width - clearFinBtn.width - Theme.iconSizeSmall - Theme.spacingM
+                                        elide: Text.ElideRight
+                                        text: (root.totals.finished_failed || 0) > 0
+                                            ? I18n.trFor("duxHerdrFleet", "Finished (%1 · %2 failed)").arg(root.totals.finished || 0).arg(root.totals.finished_failed || 0)
+                                            : I18n.trFor("duxHerdrFleet", "Finished (%1)").arg(root.totals.finished || 0)
+                                        font.pixelSize: Theme.fontSizeSmall
+                                        font.weight: Font.Medium
+                                        color: (root.totals.finished_failed || 0) > 0 ? Theme.error : Theme.surfaceVariantText
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+
+                                    StyledRect {
+                                        id: clearFinBtn
+                                        visible: root.showFinishedSection
+                                        height: clearFinLbl.implicitHeight + Theme.spacingXXS * 2
+                                        width: clearFinLbl.implicitWidth + Theme.spacingS * 2
+                                        radius: Theme.cornerRadiusXS
+                                        color: Theme.surfaceContainer
+                                        anchors.verticalCenter: parent.verticalCenter
+
+                                        StyledText {
+                                            id: clearFinLbl
+                                            anchors.centerIn: parent
+                                            text: I18n.trFor("duxHerdrFleet", "Clear all")
+                                            font.pixelSize: Theme.fontSizeSmall
+                                            color: Theme.surfaceText
+                                        }
+
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.clearAllFinished()
+                                        }
+                                    }
+                                }
+
+                                MouseArea {
+                                    id: finHdrMouse
+                                    anchors.left: parent.left
+                                    anchors.top: parent.top
+                                    anchors.bottom: parent.bottom
+                                    width: parent.width - (clearFinBtn.visible ? clearFinBtn.width + Theme.spacingM : 0)
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.showFinishedSection = !root.showFinishedSection
+                                }
+                            }
+
+                            Repeater {
+                                model: root.showFinishedSection ? (root.fleet.finished || []).slice(0, 10) : []
+
+                                delegate: StyledRect {
+                                    id: finItem
+                                    required property var modelData
+                                    width: fleetListCol.width
+                                    height: finRow.implicitHeight + Theme.spacingXXS * 2
+                                    radius: Theme.cornerRadiusSmall
+                                    color: Theme.surfaceContainer
+
+                                    Row {
+                                        id: finRow
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        anchors.leftMargin: Theme.spacingS
+                                        anchors.rightMargin: Theme.spacingS
+                                        spacing: Theme.spacingXS
+
+                                        Rectangle {
+                                            width: Math.round(Theme.fontSizeSmall * 0.55)
+                                            height: width
+                                            radius: Theme.cornerRadiusFull
+                                            color: finItem.modelData.failed ? Theme.error : Theme.outline
+                                            anchors.verticalCenter: parent.verticalCenter
+                                        }
+
+                                        StyledText {
+                                            width: parent.width - finAgoText.implicitWidth - finRmBtn.width - Theme.spacingM * 2
+                                            elide: Text.ElideRight
+                                            text: (finItem.modelData.title || finItem.modelData.address)
+                                                + (finItem.modelData.where ? ("  ·  " + finItem.modelData.where) : "")
+                                                + (finItem.modelData.failed ? ("  (" + finItem.modelData.reason + ")") : "")
+                                            font.pixelSize: Theme.fontSizeSmall
+                                            color: finItem.modelData.failed ? Theme.error : Theme.surfaceVariantText
+                                            anchors.verticalCenter: parent.verticalCenter
+                                        }
+
+                                        StyledText {
+                                            id: finAgoText
+                                            text: finItem.modelData.ago || ""
+                                            font.pixelSize: Theme.fontSizeSmall
+                                            color: Theme.surfaceVariantText
+                                            anchors.verticalCenter: parent.verticalCenter
+                                        }
+
+                                        StyledRect {
+                                            id: finRmBtn
+                                            width: Theme.iconSizeSmall + Theme.spacingXS
+                                            height: width
+                                            radius: Theme.cornerRadiusXS
+                                            color: "transparent"
+                                            anchors.verticalCenter: parent.verticalCenter
+
+                                            DIcon {
+                                                anchors.centerIn: parent
+                                                name: "delete_outline"
+                                                size: Theme.iconSizeSmall
+                                                color: Theme.surfaceVariantText
+                                            }
+
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: root.removeFinished(finItem.modelData.address)
                                             }
                                         }
                                     }

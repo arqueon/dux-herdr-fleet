@@ -5,8 +5,9 @@ import Quickshell
 import Quickshell.Io
 import qs.Services
 
-// Shared IPC controller so `dms ipc call duxHerdrFleet toggle|open|close|refresh|status`
-// targets the widget instance on the focused monitor.
+// Lightweight IPC router singleton so `dms ipc call duxHerdrFleet ...`
+// targets the widget instance on the focused monitor, while keeping all
+// hot-reloadable logic and processes inside `HerdrFleetWidget.qml`.
 QtObject {
     id: root
 
@@ -68,6 +69,11 @@ QtObject {
         function status(): string {
             var widget = root.focusedRoot();
             return widget ? widget.statusFromIpc() : "HERDR_UNAVAILABLE";
+        }
+
+        function focusUrgent(): string {
+            var widget = root.focusedRoot();
+            return (widget && widget.focusUrgentFromIpc) ? widget.focusUrgentFromIpc() : "HERDR_UNAVAILABLE";
         }
     }
 }

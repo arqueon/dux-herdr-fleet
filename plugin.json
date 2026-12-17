@@ -1,30 +1,32 @@
 {
-  "$schema": "https://github.com/AvengeMedia/DankMaterialShell/raw/refs/heads/master/PLUGINS/plugin-schema.json",
+  "$schema": "https://github.com/duxlabs-dev/dux-shell/raw/refs/heads/master/quickshell/PLUGINS/plugin-schema.json",
   "id": "duxHerdrFleet",
   "name": "Dux Herdr Fleet",
-  "description": "Multi-machine and workspace agent monitor for herdr and optional Herdr Desktop App (hc/herdr-app) with live status filters, search, context tokens, machine filter, clickable notifications, and cross-machine pane focus. Switching the herdr window to another machine drives herdr's Go to picker through kitty remote control (needs listen_on); an opt-in setting can use a Wayland virtual keyboard instead. Compositor window focus is Niri-only. Fork of Mor-dev/herdr-agent-monitor.",
-  "version": "1.3.3",
+  "description": "Real-time multi-machine agent fleet monitor and quick triage controller for Herdr Desktop App (herdr-app) and herdr-core (hc). Streams live events via hc events, mirrors Herdr's Agents priority view (Pinned, Needs you, Done, Working, Idle) with nested sub-agents and per-state bar counters, and offers inline terminal preview (hc read), quick replies (hc send), pin/peek/interrupt, quick agent launch, Control Center integration, and clickable desktop alerts.",
+  "version": "2.0.0",
+  "license": "MIT",
   "author": "arqueon",
   "repo": "https://github.com/arqueon/dux-herdr-fleet",
-  "icon": "smart_toy",
+  "icon": "hub",
   "type": "widget",
   "category": "monitoring",
   "capabilities": [
     "dankbar-widget",
+    "control-center",
     "monitoring",
     "ipc"
   ],
   "component": "./HerdrFleetWidget.qml",
   "settings": "./HerdrFleetSettings.qml",
+  "startupCheck": "./StartupCheck.qml",
   "permissions": [
     "process",
     "settings_read",
     "settings_write"
   ],
   "dependencies": [
-    "herdr",
-    "python3",
-    "jq"
+    "hc",
+    "python3"
   ],
   "compositors": [
     "any"

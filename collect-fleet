@@ -1,47 +1,199 @@
 #!/usr/bin/env python3
-"""Parallel multi-machine & workspace collector for Dux Herdr Fleet (duxHerdrFleet).
+"""Real-time & one-shot fleet bridge for Dux Herdr Fleet v2.0 (duxHerdrFleet).
 
-Queries local `herdr api snapshot`, all enabled SSH machines from `herdr machine list`,
-and optionally `hc ls --json` (Herdr Desktop App / herdr-core), returning a single
-compact JSON document for the Quickshell widget.
+Built exclusively for Herdr Desktop App (`herdr-app`) and `herdr-core` (`hc`).
+Subscribes to `hc events --json` for instant multi-machine terminal updates and
+merges `herdr-app ls` / `herdr-app status` / `hc machine ls --json` to mirror
+Herdr App's native `Agents` priority order:
+    Pinned -> Needs you (blocked/error) -> Done -> Working -> Idle
+with nested sub-agent trees, unseen turn tracking, headless background jobs,
+recent finished terminals, launch metadata, and focus-aware desktop alerts.
 """
 
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
+import select
+import signal
 import socket
 import subprocess
 import sys
+import time
+import unicodedata
 from typing import Any
 
 
-STATUS_PRIORITY = {
-    "blocked": 0,
-    "working": 1,
-    "idle": 2,
-    "unknown": 3,
-    "done": 4,
+def ensure_path() -> None:
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    extra = [
+        os.path.join(home, ".local", "bin"),
+        os.path.join(home, ".bin"),
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]
+    cur = os.environ.get("PATH", "")
+    parts = [p for p in cur.split(":") if p]
+    for p in reversed(extra):
+        if p not in parts:
+            parts.insert(0, p)
+    os.environ["PATH"] = ":".join(parts)
+
+
+# Priority ranks matching Herdr App `mods/agents/main.js`
+RANK = {
+    "blocked": 4,
+    "error": 4,
+    "done": 3,
+    "working": 2,
+    "idle": 1,
 }
+
+SECTION_LABELS = {
+    4: ("needs_you", "Needs you", "blocked"),
+    3: ("done", "Done", "done"),
+    2: ("working", "Working", "working"),
+    1: ("idle", "Idle", "idle"),
+}
+
+KNOWN_AGENTS = {
+    "claude",
+    "claude-code",
+    "antigravity",
+    "agy",
+    "codex",
+    "hermes",
+    "pi",
+    "opencode",
+    "gemini",
+    "aider",
+    "goose",
+    "amp",
+    "cursor",
+    "cursor-agent",
+    "droid",
+    "kiro",
+    "cline",
+    "roo",
+}
+
+PLAIN_SHELLS = {
+    "",
+    "shell",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "dash",
+    "nu",
+    "nushell",
+    "ksh",
+    "tcsh",
+    "csh",
+    "login",
+}
+
+AGENT_DISPLAY_NAMES = {
+    "claude": "claude",
+    "claude-code": "claude",
+    "antigravity": "agy",
+    "agy": "agy",
+    "codex": "codex",
+    "hermes": "hermes",
+    "opencode": "opencode",
+    "gemini": "gemini",
+    "pi": "pi",
+}
+
+STATUS_GLYPHS = frozenset("✳⏳✔●•▪▫✦✧⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✋⚡⚠🔄⟳↻▶▸►")
 
 
 def shorten_cwd(cwd: str, home: str) -> str:
     if not cwd:
         return ""
     if home and (cwd == home or cwd.startswith(home + "/")):
-        return "~" + cwd[len(home) :]
+        return "~" + cwd[len(home):]
     for prefix in ("/home/", "/Users/"):
         if cwd.startswith(prefix):
-            parts = cwd[len(prefix) :].split("/", 1)
-            if len(parts) == 1:
-                return "~"
-            return "~/" + parts[1]
+            parts = cwd[len(prefix):].split("/", 1)
+            return "~" if len(parts) == 1 else "~/" + parts[1]
     return cwd
 
 
-def run_json_cmd(cmd: list[str], timeout: float) -> dict[str, Any] | None:
+def clean_agent_title(raw: str | None) -> str:
+    """Port of Herdr App's `clean(s)` in `mods/agents/main.js`.
+
+    Drops leading status glyphs, spinners, and Codex's `[ ! ] ` / `[ . ] `
+    while preserving opening brackets (`[web] login`), quotes, and real emojis.
+    """
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    while True:
+        if s.startswith("[ ! ] ") or s.startswith("[ . ] "):
+            s = s[6:].lstrip()
+            continue
+        if len(s) >= 2 and s[0] in ("✋", "⏳"):
+            idx = 2 if s[1] == "\ufe0f" else 1
+            if idx < len(s) and s[idx].isspace():
+                s = s[idx:].lstrip()
+                continue
+        ch = s[0]
+        if ch in STATUS_GLYPHS or ch == "\ufe0f" or ch.isspace():
+            s = s[1:]
+            continue
+        cat = unicodedata.category(ch)
+        # Stop at letters, numbers, opening brackets/quotes, or quotes
+        if cat[0] in ("L", "N") or cat in ("Ps", "Pi") or ch in ('"', "'", "[", "(", "{"):
+            break
+        # Stop at real emoji symbols (So) that aren't in STATUS_GLYPHS
+        if cat == "So" and ord(ch) >= 0x1F300:
+            break
+        # Drop leading punctuation/separators left after a spinner ("- Thinking")
+        s = s[1:]
+        if not s:
+            break
+    return s.strip()
+
+
+def is_telling_title(raw_title: str | None, cleaned: str, addr: str, prog_name: str, prog_key: str) -> bool:
+    if not cleaned:
+        return False
+    low = cleaned.lower()
+    if cleaned == addr or low in (prog_name.lower(), prog_key.lower(), "claude code", "antigravity", "codex"):
+        return False
+    if low.startswith("π -") or low.startswith("pi -"):
+        return False
+    # Strip leading non-alnum/path chars to detect raw paths like ~/foo or /home/foo
+    stripped = (raw_title or "").lstrip()
+    while stripped and not (stripped[0].isalnum() or stripped[0] in ("~", "/")):
+        stripped = stripped[1:]
+    if stripped.startswith("~/") or stripped == "~" or stripped.startswith("/"):
+        return False
+    if "@" in cleaned and (" " not in cleaned or ":" in cleaned):
+        return False
+    return True
+
+
+def format_duration(delta_ms: int) -> str:
+    if delta_ms <= 0:
+        return "<1m"
+    mins = delta_ms // 60000
+    if mins < 1:
+        return "<1m"
+    if mins < 60:
+        return f"{mins}m"
+    hours = mins // 60
+    if hours < 24:
+        return f"{hours}h"
+    return f"{hours // 24}d"
+
+
+def run_json_cmd(cmd: list[str], timeout: float = 2.0) -> Any:
     try:
         res = subprocess.run(
             cmd,
@@ -57,815 +209,1396 @@ def run_json_cmd(cmd: list[str], timeout: float) -> dict[str, Any] | None:
         return None
 
 
-def get_configured_machines(include_remote: bool, timeout: float) -> list[dict[str, Any]]:
-    hostname = socket.gethostname()
-    seen_targets: set[tuple[str, str]] = {
-        ("local", "default"),
-        ("localhost", "default"),
-        (hostname, "default"),
-    }
-    machines: list[dict[str, Any]] = [
-        {
-            "id": "local",
-            "label": f"local ({hostname})",
-            "short_label": "local",
-            "target": "local",
-            "session": "default",
-            "isLocal": True,
-        }
-    ]
-    if not include_remote:
-        return machines
+def read_json_file(path: str) -> Any:
+    try:
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+    except Exception:
+        pass
+    return None
 
-    # Prefer the machine-readable listing; fall back to the tab-separated text output.
-    profiles: list[dict[str, Any]] = []
-    listed = run_json_cmd(["herdr", "machine", "list", "--json"], timeout=timeout)
-    if isinstance(listed, list):
-        profiles = [p for p in listed if isinstance(p, dict)]
-    else:
+
+def load_state_tracker(tracker_path: str) -> dict[str, dict[str, Any]]:
+    data = read_json_file(tracker_path)
+    if isinstance(data, dict):
+        return {k: v for k, v in data.items() if isinstance(v, dict)}
+    return {}
+
+
+def save_state_tracker(tracker_path: str, tracker: dict[str, dict[str, Any]]) -> None:
+    try:
+        os.makedirs(os.path.dirname(tracker_path), exist_ok=True)
+        tmp = tracker_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(tracker, fh, separators=(",", ":"))
+        os.replace(tmp, tracker_path)
+    except Exception:
+        pass
+
+
+def fetch_events_snapshot(timeout: float = 3.0) -> dict[str, dict[str, Any]] | None:
+    """Read line 1 of `hc events --json` (~5 ms) for full Terminal objects across all machines."""
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            ["hc", "events", "--json"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        assert proc.stdout is not None
+        ready, _, _ = select.select([proc.stdout], [], [], timeout)
+        if not ready:
+            return None
+        line = proc.stdout.readline()
+        if not line:
+            return None
+        parsed = json.loads(line)
+        terms = parsed.get("terminals")
+        if not isinstance(terms, list):
+            return None
+        out: dict[str, dict[str, Any]] = {}
+        for item in terms:
+            if isinstance(item, dict) and item.get("address"):
+                out[str(item["address"])] = item
+        return out
+    except Exception:
+        return None
+    finally:
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+
+def is_herdr_app_focused() -> bool:
+    """Return True if Herdr Desktop App currently holds compositor window focus."""
+    # 1. Niri
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    niri_sock = os.environ.get("NIRI_SOCKET", "")
+    if not niri_sock or not os.path.exists(niri_sock):
+        try:
+            socks = sorted(
+                (os.path.join(xdg_runtime, f) for f in os.listdir(xdg_runtime) if f.startswith("niri") and f.endswith(".sock")),
+                key=lambda p: os.path.getmtime(p),
+                reverse=True,
+            )
+            if socks:
+                niri_sock = socks[0]
+        except Exception:
+            niri_sock = ""
+    if niri_sock:
+        env = dict(os.environ, NIRI_SOCKET=niri_sock)
         try:
             res = subprocess.run(
-                ["herdr", "machine", "list"],
+                ["niri", "msg", "-j", "focused-window"],
                 capture_output=True,
                 text=True,
-                timeout=timeout,
+                timeout=0.8,
+                env=env,
                 check=False,
             )
-            if res.returncode == 0:
-                for raw in res.stdout.splitlines():
-                    parts = raw.strip().split("\t")
-                    if len(parts) >= 5:
-                        profiles.append(
-                            {
-                                "id": parts[0],
-                                "label": parts[1],
-                                "target": parts[2],
-                                "session": parts[3],
-                                "enabled": parts[4] == "enabled",
-                            }
-                        )
+            if res.returncode == 0 and res.stdout.strip():
+                fw = json.loads(res.stdout)
+                if isinstance(fw, dict):
+                    app_id = str(fw.get("app_id") or "").lower()
+                    title = str(fw.get("title") or "").lower()
+                    return "herdr-app" in app_id or app_id == "herdr" or title == "herdr"
         except Exception:
             pass
 
-    for prof in profiles:
-        if not prof.get("enabled"):
-            continue
-        # `herdr --machine` accepts the label or the profile id; the label is what the
-        # TUI shows and what endpoints.json stores, so it is the canonical machine id here.
-        mid = str(prof.get("label") or prof.get("id") or "").strip()
-        target = str(prof.get("target") or "").strip()
-        session = str(prof.get("session") or "default").strip() or "default"
-        if not mid:
-            continue
-        canon_key = (target, session)
-        if canon_key in seen_targets:
-            continue
-        seen_targets.add(canon_key)
-        machines.append(
-            {
-                "id": mid,
-                "label": mid,
-                "short_label": mid,
-                "target": target,
-                "session": session,
-                "isLocal": False,
-            }
-        )
-    return machines
+    # 2. Hyprland
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        fw = run_json_cmd(["hyprctl", "activewindow", "-j"], timeout=0.8)
+        if isinstance(fw, dict):
+            cls = str(fw.get("class") or fw.get("initialClass") or "").lower()
+            return "herdr-app" in cls or cls == "herdr"
+
+    # 3. Sway
+    if os.environ.get("SWAYSOCK"):
+        tree = run_json_cmd(["swaymsg", "-t", "get_tree"], timeout=0.8)
+        if isinstance(tree, dict):
+            stack = [tree]
+            while stack:
+                node = stack.pop()
+                if node.get("focused"):
+                    app_id = str(node.get("app_id") or "").lower()
+                    return "herdr-app" in app_id or app_id == "herdr"
+                stack.extend(node.get("nodes") or [])
+                stack.extend(node.get("floating_nodes") or [])
+
+    return False
 
 
-def deduplicate_herdr_agents(raw_agents: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Deduplicate agents by canonical (workspace_id, pane_id), keeping active over stale."""
-    best_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-    order: list[tuple[str, str]] = []
-    for idx, a in enumerate(raw_agents):
-        wid = str(a.get("workspace_id") or "default").strip()
-        pane_id = str(a.get("pane_id") or f"anon-{idx}").strip()
-        canon_key = (wid, pane_id)
-        st = str(a.get("agent_status") or "unknown").lower()
-        prio = STATUS_PRIORITY.get(st, 9)
-        if canon_key not in best_by_key:
-            order.append(canon_key)
-            best_by_key[canon_key] = a
-        else:
-            prev_st = str(best_by_key[canon_key].get("agent_status") or "unknown").lower()
-            prev_prio = STATUS_PRIORITY.get(prev_st, 9)
-            if prio < prev_prio or (prio == prev_prio and bool(a.get("focused"))):
-                best_by_key[canon_key] = a
-    return [best_by_key[k] for k in order]
+def flatten_msg(raw_msg: str | None, max_len: int = 135) -> str:
+    if not raw_msg:
+        return ""
+    flat = " ".join(raw_msg.replace("**", "").replace("`", "").split()).strip()
+    if len(flat) > max_len:
+        return flat[: max_len - 1].rstrip() + "…"
+    return flat
 
 
-def parse_herdr_snapshot(
-    machine: dict[str, Any],
-    data: dict[str, Any] | None,
-    home: str,
-    include_empty_spaces: bool,
+def parse_terminal_status(
+    term: dict[str, Any],
+    fallback_app: str = "",
+    app_effective_status: str = "",
+    seen_done: bool = False,
 ) -> dict[str, Any]:
-    counts = {"total": 0, "blocked": 0, "working": 0, "idle": 0, "done": 0, "unknown": 0}
-    if not data or "result" not in data or "snapshot" not in data["result"]:
-        return {
-            **machine,
-            "backend": "herdr",
-            "reachable": False,
-            "counts": counts,
-            "workspaces": [],
-        }
+    st_obj = term.get("status")
+    raw_state = ""
+    st_app = ""
+    st_kind = ""
+    st_msg = ""
+    st_title = ""
+    st_progress: int | None = None
 
-    snap = data["result"]["snapshot"]
-    raw_workspaces = snap.get("workspaces") or []
-    raw_tabs = snap.get("tabs") or []
-    raw_panes = snap.get("panes") or []
-    raw_agents = deduplicate_herdr_agents(snap.get("agents") or [])
+    if isinstance(st_obj, dict):
+        raw_state = str(st_obj.get("state") or "").strip().lower()
+        st_app = str(st_obj.get("app") or "").strip()
+        st_kind = str(st_obj.get("kind") or "").strip().lower()
+        st_msg = flatten_msg(str(st_obj.get("msg") or ""))
+        st_title = str(st_obj.get("title") or "").strip()
+        prog_val = st_obj.get("progress")
+        if isinstance(prog_val, (int, float)) and 0 <= int(prog_val) <= 100:
+            st_progress = int(prog_val)
+    elif isinstance(st_obj, str):
+        raw_state = st_obj.strip().lower()
 
-    tab_by_id = {t.get("tab_id"): t for t in raw_tabs if isinstance(t, dict) and t.get("tab_id")}
-    pane_by_id = {p.get("pane_id"): p for p in raw_panes if isinstance(p, dict) and p.get("pane_id")}
-    ws_by_id: dict[str, dict[str, Any]] = {}
-    ws_order: list[str] = []
+    app_st = (app_effective_status or "").strip().lower()
+    if not raw_state and app_st:
+        raw_state = app_st
 
-    for w in sorted(raw_workspaces, key=lambda x: x.get("number", 999)):
-        wid = w.get("workspace_id")
-        if not wid or wid in ws_by_id:
-            continue
-        ws_order.append(wid)
-        ws_by_id[wid] = {
-            "workspace_id": wid,
-            "number": w.get("number", 0),
-            "label": w.get("label") or wid,
-            "focused": bool(w.get("focused", False)),
-            "pane_count": w.get("pane_count", 0),
-            "tab_count": w.get("tab_count", 0),
-            "agent_status": w.get("agent_status") or "unknown",
-            "agents": [],
-        }
+    fg = term.get("foreground") if isinstance(term.get("foreground"), dict) else {}
+    fg_name = str(fg.get("name") or "").strip()
+    raw_prog = st_app or fallback_app or str(term.get("agent") or "").strip() or fg_name
+    prog_low = os.path.basename(raw_prog).lower() if raw_prog else ""
 
-    agents_per_tab: dict[str, int] = {}
-    for a in raw_agents:
-        pane_id = a.get("pane_id") or ""
-        pane = pane_by_id.get(pane_id, {})
-        tid = str(a.get("tab_id") or pane.get("tab_id") or "").strip()
-        if tid:
-            agents_per_tab[tid] = agents_per_tab.get(tid, 0) + 1
+    has_osc_status = bool(raw_state)
+    is_known_agent = prog_low in KNOWN_AGENTS or any(prog_low.startswith(k + "-") for k in ("claude", "codex", "agy"))
+    is_plain_shell = prog_low in PLAIN_SHELLS and not has_osc_status
 
-    for a in raw_agents:
-        pane_id = a.get("pane_id") or ""
-        wid = a.get("workspace_id") or "default"
-        pane = pane_by_id.get(pane_id, {})
-        if wid not in ws_by_id:
-            ws_order.append(wid)
-            ws_by_id[wid] = {
-                "workspace_id": wid,
-                "number": len(ws_order),
-                "label": wid,
-                "focused": False,
-                "pane_count": 1,
-                "tab_count": 1,
-                "agent_status": a.get("agent_status") or "unknown",
-                "agents": [],
-            }
-
-        status = (a.get("agent_status") or "unknown").lower()
-        if status not in counts:
-            status = "unknown"
-        counts["total"] += 1
-        counts[status] += 1
-
-        tab_id = str(a.get("tab_id") or pane.get("tab_id") or "").strip()
-        tab = tab_by_id.get(tab_id, {})
-        tab_label = str(tab.get("label") or "").strip()
-        tokens = a.get("tokens") or pane.get("tokens") or {}
-        pane_label = (pane.get("label") or "").strip()
-        stripped_title = (
-            a.get("terminal_title_stripped")
-            or pane.get("terminal_title_stripped")
-            or ""
-        ).strip()
-        agent_name = str(a.get("agent") or "agent").strip()
-
-        # Prefer pane_label when stripped_title is a generic banner like "π - user" or "Claude Code"
-        is_generic_banner = (
-            not stripped_title
-            or stripped_title.startswith("π -")
-            or stripped_title.lower() in ("claude code", agent_name.lower())
-        )
-        if not is_generic_banner:
-            display_title = stripped_title
+    # In Herdr App, looking at a `done` agent marks it seen and turns its effective
+    # status in the Agents sidebar from `done` into `idle`. Follow `herdr-app ls` when
+    # open, or `view.json` attention.seen when the window is closed.
+    effective_state = raw_state
+    if app_st in ("blocked", "working", "done", "idle"):
+        if raw_state == "error" and app_st == "blocked":
+            effective_state = "error"
         else:
-            display_title = pane_label or stripped_title or (
-                tab_label if agents_per_tab.get(tab_id, 0) <= 1 and not tab_label.isdigit() else ""
-            ) or agent_name
+            effective_state = app_st
+    elif raw_state == "done" and seen_done:
+        effective_state = "idle"
 
-        subtitle = ""
-        if pane_label and pane_label != display_title:
-            subtitle = pane_label
-        elif (
-            tab_label
-            and not tab_label.isdigit()
-            and tab_label != display_title
-            and agents_per_tab.get(tab_id, 0) <= 1
-        ):
-            subtitle = tab_label
-        elif stripped_title and stripped_title != display_title:
-            subtitle = stripped_title
+    if effective_state == "error":
+        section_status = "blocked"
+        if not st_kind:
+            st_kind = "error"
+    elif effective_state in ("blocked", "done", "working", "idle"):
+        section_status = effective_state
+    else:
+        effective_state = "idle" if (has_osc_status or is_known_agent) else ""
+        section_status = "idle"
 
-        cwd = a.get("foreground_cwd") or a.get("cwd") or pane.get("cwd") or ""
-        ws_info = ws_by_id[wid]
-
-        ws_info["agents"].append(
-            {
-                "key": f"herdr:{machine['id']}:{pane_id}",
-                "backend": "herdr",
-                "machine_id": machine["id"],
-                "machine_label": machine["label"],
-                "machine_short": machine["short_label"],
-                "is_local": machine["isLocal"],
-                "workspace_id": wid,
-                "workspace_number": ws_info["number"],
-                "workspace_label": ws_info["label"],
-                "tab_id": tab_id,
-                "pane_id": pane_id,
-                "agent": agent_name,
-                "agent_status": status,
-                "title": display_title,
-                "subtitle": subtitle,
-                "cwd": shorten_cwd(cwd, home),
-                "context": (tokens.get("context") or "").strip(),
-                "limit": (tokens.get("limit") or "").strip(),
-                "cache": (tokens.get("cache_high") or "").strip(),
-                "focused": bool(a.get("focused", False) or pane.get("focused", False)),
-            }
-        )
-
-    workspaces_out = []
-    for wid in ws_order:
-        w = ws_by_id[wid]
-        w["agents"].sort(
-            key=lambda item: (
-                STATUS_PRIORITY.get(item["agent_status"], 9),
-                item["pane_id"],
-            )
-        )
-        if w["agents"] or include_empty_spaces:
-            workspaces_out.append(w)
+    short_agent = AGENT_DISPLAY_NAMES.get(prog_low, prog_low or "shell")
 
     return {
-        **machine,
-        "backend": "herdr",
-        "reachable": True,
-        "counts": counts,
-        "workspaces": workspaces_out,
+        "raw_state": effective_state or "idle",
+        "osc_state": raw_state or "idle",
+        "section_status": section_status,
+        "kind": st_kind,
+        "msg": st_msg,
+        "status_title": st_title,
+        "progress": st_progress,
+        "program_raw": raw_prog or "shell",
+        "program_key": prog_low or "shell",
+        "agent_short": short_agent,
+        "is_agent": has_osc_status or is_known_agent,
+        "is_plain_shell": is_plain_shell,
     }
 
 
-def fetch_machine(
-    machine: dict[str, Any],
-    timeout: float,
+def build_fleet_payload(
+    terminals_by_addr: dict[str, dict[str, Any]],
     home: str,
-    include_empty_spaces: bool,
-) -> dict[str, Any]:
-    if machine["isLocal"]:
-        cmd = ["herdr", "api", "snapshot"]
-    else:
-        cmd = ["herdr", "--machine", machine["id"], "api", "snapshot"]
-    data = run_json_cmd(cmd, timeout=timeout)
-    return parse_herdr_snapshot(machine, data, home, include_empty_spaces)
+    tracker: dict[str, dict[str, Any]],
+    include_empty_spaces: bool = False,
+    include_settled: bool = False,
+) -> tuple[dict[str, Any], bool]:
+    """Combine live/finished hc terminals with herdr-app window layout & machines."""
+    now_ms = int(time.time() * 1000)
+    hostname = socket.gethostname()
 
+    app_home = os.environ.get("HERDR_APP_HOME") or os.path.join(home, ".config", "herdr-app")
+    view_json = read_json_file(os.path.join(app_home, "view.json")) or {}
+    shared_json = read_json_file(os.path.join(app_home, "shared.json")) or {}
 
-def strip_agent_title(raw: str) -> str:
-    text = (raw or "").strip()
-    while text and text[0] in ("✳", "⏳", "✔", "●", "•", "▪", "▫"):
-        text = text[1:].strip()
-    return text
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        f_app_ls = pool.submit(run_json_cmd, ["herdr-app", "ls"], 1.2)
+        f_app_st = pool.submit(run_json_cmd, ["herdr-app", "status"], 1.0)
+        f_machines = pool.submit(run_json_cmd, ["hc", "machine", "ls", "--json"], 1.5)
+        f_srv = pool.submit(run_json_cmd, ["hc", "server", "status", "--json"], 1.0)
 
+        app_ls = f_app_ls.result()
+        app_status = f_app_st.result()
+        machines_resp = f_machines.result()
+        server_status = f_srv.result()
 
-def load_hc_local_state(home: str) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
-    """Read herdr-core local state files (~/.local/state/herdr-core/default/{terminals,machines}.json)
-    for instant (<1ms) terminal titles, status messages, and configured hc machines."""
-    if not home:
-        return {}, []
-    base = os.path.join(home, ".local", "state", "herdr-core", "default")
-    terms_by_addr: dict[str, dict[str, Any]] = {}
-    machines_list: list[dict[str, Any]] = []
+    app_running = isinstance(app_ls, dict) and isinstance(app_ls.get("spaces"), list)
+    focused_pane_id = str((app_status or {}).get("focused_pane") or "")
+    focused_agent_addr = str((app_status or {}).get("agent") or "")
+    core_version = str((server_status or {}).get("version") or "")
+    core_name = str(((server_status or {}).get("core") or {}).get("name") or hostname)
 
-    terms_path = os.path.join(base, "terminals.json")
-    if os.path.isfile(terms_path):
-        try:
-            with open(terms_path, "r", encoding="utf-8") as fh:
-                tdata = json.load(fh)
-            raw_terms = tdata.get("terminals") if isinstance(tdata, dict) else None
-            items_iter = (
-                raw_terms.values()
-                if isinstance(raw_terms, dict)
-                else (raw_terms if isinstance(raw_terms, list) else [])
-            )
-            for item in items_iter:
-                if not isinstance(item, dict):
-                    continue
-                addr = str(item.get("address") or item.get("id") or "").strip()
-                if item.get("state") == "live" and addr:
-                    terms_by_addr[addr] = item
-        except (OSError, json.JSONDecodeError):
-            pass
-
-    machines_path = os.path.join(base, "machines.json")
-    if os.path.isfile(machines_path):
-        try:
-            with open(machines_path, "r", encoding="utf-8") as fh:
-                mdata = json.load(fh)
-            if isinstance(mdata, list):
-                machines_list = [m for m in mdata if isinstance(m, dict) and m.get("name")]
-        except (OSError, json.JSONDecodeError):
-            pass
-
-    return terms_by_addr, machines_list
-
-
-def fetch_hc_machines(
-    timeout: float,
-    home: str,
-    include_remote: bool,
-    include_empty_spaces: bool,
-) -> list[dict[str, Any]]:
-    terms_meta, state_machines = load_hc_local_state(home)
-
-    # 1. Fast query to herdr-app ls (~4ms when window is open) for exact spaces & remote panes
-    app_data = run_json_cmd(["herdr-app", "ls"], timeout=1.5)
-
-    # 2. Query hc ls --json when remote polling is requested or when neither app_data nor local state is available.
-    #    hc ls --json can take ~3.0s when remote hc machines are configured, so give it at least 5.0s.
-    hc_data = None
-    if include_remote or (app_data is None and not terms_meta):
-        hc_data = run_json_cmd(["hc", "ls", "--json"], timeout=max(5.0, timeout + 1.5))
-
-    if app_data is None and hc_data is None and not terms_meta and not state_machines:
-        return []
-
-    # Build configured hc machines map: "local" + remote machines from machines.json / hc ls / herdr-app ls
-    hc_hosts_order: list[str] = ["local"]
-    hc_host_info: dict[str, dict[str, Any]] = {
+    # 1. Build machines registry + host->name alias table (e.g. cachyos-ofi -> oficina)
+    machines_order: list[str] = ["local"]
+    host_alias_to_name: dict[str, str] = {
+        "local": "local",
+        hostname.lower(): "local",
+        core_name.lower(): "local",
+    }
+    machines_meta: dict[str, dict[str, Any]] = {
         "local": {
-            "host": "local",
-            "id": "hc:local",
-            "short_label": "hc · local",
-            "label": "Herdr App · local",
+            "id": "local",
+            "name": "local",
+            "label": f"local ({core_name})",
+            "short_label": "local",
+            "host": core_name,
             "target": "local",
             "isLocal": True,
+            "state": "connected",
             "reachable": True,
+            "needs_login": False,
+            "version": core_version,
+            "linger": bool((server_status or {}).get("keeps_running_after_logout")),
         }
     }
 
-    seen_targets: set[str] = set()
-    for m in state_machines:
-        name = str(m.get("name") or "").strip()
-        if not name or name == "local":
-            continue
-        target = str(m.get("target") or m.get("host") or name).strip()
-        canon = target.lower()
-        if canon in seen_targets:
-            continue
-        seen_targets.add(canon)
-        if name not in hc_host_info:
-            hc_hosts_order.append(name)
-            hc_host_info[name] = {
-                "host": name,
-                "id": f"hc:{name}",
-                "short_label": f"hc · {name}",
-                "label": f"Herdr App · {name}" + (f" ({target})" if target and target != name else ""),
-                "target": target,
+    raw_machines = (machines_resp or {}).get("machines") if isinstance(machines_resp, dict) else None
+    if isinstance(raw_machines, list):
+        for m in raw_machines:
+            if not isinstance(m, dict):
+                continue
+            mname = str(m.get("name") or "").strip()
+            if not mname or mname == "local":
+                continue
+            mhost = str(m.get("host") or mname).strip()
+            mtarget = str(m.get("target") or mhost).strip()
+            mstate = str(m.get("state") or "unknown").strip().lower()
+            reachable = mstate in ("connected", "ready", "ok")
+            needs_login = "login" in mstate or "auth" in mstate
+            if mname not in machines_meta:
+                machines_order.append(mname)
+            machines_meta[mname] = {
+                "id": mname,
+                "name": mname,
+                "label": f"{mname} ({mtarget})" if mtarget and mtarget != mname else mname,
+                "short_label": mname,
+                "host": mhost,
+                "target": mtarget,
                 "isLocal": False,
-                "reachable": True,
+                "state": mstate,
+                "reachable": reachable,
+                "needs_login": needs_login,
+                "version": str(m.get("version") or ""),
+                "linger": bool(m.get("keeps_running_after_logout")),
             }
+            host_alias_to_name[mname.lower()] = mname
+            if mhost and mhost.lower() not in host_alias_to_name:
+                host_alias_to_name[mhost.lower()] = mname
 
-    if hc_data and isinstance(hc_data.get("machines"), list):
-        for m in hc_data["machines"]:
-            name = str(m.get("name") or "").strip()
-            if not name or name == "local":
-                continue
-            state = str(m.get("state") or "").lower()
-            reachable = state in ("connected", "ready", "ok", "")
-            if name not in hc_host_info:
-                hc_hosts_order.append(name)
-                hc_host_info[name] = {
-                    "host": name,
-                    "id": f"hc:{name}",
-                    "short_label": f"hc · {name}",
-                    "label": f"Herdr App · {name}",
-                    "target": name,
+    # Also infer any machine prefixes seen in terminal addresses
+    for addr in terminals_by_addr:
+        if "/" in addr:
+            m_prefix = addr.split("/", 1)[0]
+            if m_prefix not in machines_meta:
+                machines_order.append(m_prefix)
+                machines_meta[m_prefix] = {
+                    "id": m_prefix,
+                    "name": m_prefix,
+                    "label": m_prefix,
+                    "short_label": m_prefix,
+                    "host": m_prefix,
+                    "target": m_prefix,
                     "isLocal": False,
-                    "reachable": reachable,
+                    "state": "connected",
+                    "reachable": True,
+                    "needs_login": False,
+                    "version": "",
+                    "linger": False,
                 }
-            else:
-                hc_host_info[name]["reachable"] = reachable
+                host_alias_to_name[m_prefix.lower()] = m_prefix
 
-    # Merge terminal info by address from terminals.json and hc ls --json
-    merged_terms: dict[str, dict[str, Any]] = {}
-    for addr, item in terms_meta.items():
-        st_obj = item.get("status")
-        st_state = st_obj.get("state") if isinstance(st_obj, dict) else (st_obj if isinstance(st_obj, str) else None)
-        st_app = st_obj.get("app") if isinstance(st_obj, dict) else None
-        st_msg = st_obj.get("msg") if isinstance(st_obj, dict) else None
-        labels = item.get("labels") or {}
-        fg = item.get("foreground") if isinstance(item.get("foreground"), dict) else {}
-        fg_name = str(fg.get("name") or "").strip()
-        merged_terms[addr] = {
-            "address": addr,
-            "agent": st_app or item.get("agent") or fg_name or "",
-            "status": str(st_state).lower() if st_state else "",
-            "title": str(item.get("title") or "").strip(),
-            "msg": str(st_msg or "").strip(),
-            "cwd": str(fg.get("cwd") or item.get("cwd") or ""),
-            "turn": item.get("turn"),
-            "where": str(labels.get("where") or "").strip(),
-            "space_id": str(labels.get("herdr.space") or "").strip(),
-            "tab_id": str(labels.get("herdr.tab") or "").strip(),
-        }
+    def resolve_parent_addr(raw_parent: str | None, child_addr: str) -> str:
+        p = (raw_parent or "").strip()
+        if not p:
+            return ""
+        if p in terminals_by_addr:
+            return p
+        if "/" in p:
+            p_host, p_rest = p.split("/", 1)
+            mapped = host_alias_to_name.get(p_host.lower())
+            if mapped:
+                cand = p_rest if mapped == "local" else f"{mapped}/{p_rest}"
+                if cand in terminals_by_addr:
+                    return cand
+        elif "/" in child_addr:
+            c_host = child_addr.split("/", 1)[0]
+            cand = f"{c_host}/{p}"
+            if cand in terminals_by_addr:
+                return cand
+        return p
 
-    if hc_data and isinstance(hc_data.get("terminals"), list):
-        for t in hc_data["terminals"]:
-            addr = str(t.get("address") or "").strip()
-            if not addr:
-                continue
-            existing = merged_terms.get(addr, {})
-            st_val = t.get("status")
-            if isinstance(st_val, dict):
-                st_str = str(st_val.get("state") or "").lower()
-                app_str = str(st_val.get("app") or "")
-            else:
-                st_str = str(st_val or "").lower()
-                app_str = str(t.get("agent") or "")
-            merged_terms[addr] = {
-                "address": addr,
-                "agent": app_str or existing.get("agent") or "",
-                "status": st_str or existing.get("status") or "",
-                "title": existing.get("title") or str(t.get("title") or "").strip(),
-                "msg": existing.get("msg") or "",
-                "cwd": str(t.get("cwd") or existing.get("cwd") or ""),
-                "turn": t.get("turn") if t.get("turn") is not None else existing.get("turn"),
-                "where": str(t.get("where") or existing.get("where") or "").strip(),
-                "space_id": existing.get("space_id") or "",
-                "tab_id": existing.get("tab_id") or "",
-            }
+    # Separate live vs finished terminals
+    live_terms: dict[str, dict[str, Any]] = {}
+    finished_raw: list[dict[str, Any]] = []
+    for addr, t in terminals_by_addr.items():
+        if t.get("state") == "live":
+            live_terms[addr] = t
+        elif t.get("state") == "finished":
+            finished_raw.append(t)
 
-    # If herdr-app ls reports remote terminals not in local terminals.json, fetch their metadata via hc get
-    if app_data and isinstance(app_data.get("spaces"), list):
-        missing_remote_addrs: list[str] = []
-        for sp in app_data["spaces"]:
-            if not isinstance(sp, dict):
-                continue
-            for tab in sp.get("tabs") or []:
-                for term_entry in tab.get("terminals") or []:
-                    addr = str(term_entry.get("terminal") or "").strip()
-                    if addr and "/" in addr and addr not in merged_terms:
-                        missing_remote_addrs.append(addr)
-        # One `hc get` per remote terminal (~110 ms each): run them in parallel so the
-        # collector does not grow linearly with the number of remote panes.
-        details: dict[str, Any] = {}
-        if missing_remote_addrs:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(missing_remote_addrs))) as hc_pool:
-                for addr, t_detail in zip(
-                    missing_remote_addrs,
-                    hc_pool.map(lambda a: run_json_cmd(["hc", "get", a, "--json"], timeout=1.0), missing_remote_addrs),
-                ):
-                    details[addr] = t_detail
-        for addr in missing_remote_addrs:
-            t_detail = details.get(addr)
-            if isinstance(t_detail, dict) and t_detail.get("address"):
-                st_obj = t_detail.get("status")
-                st_state = st_obj.get("state") if isinstance(st_obj, dict) else (st_obj if isinstance(st_obj, str) else None)
-                st_app = st_obj.get("app") if isinstance(st_obj, dict) else None
-                st_msg = st_obj.get("msg") if isinstance(st_obj, dict) else None
-                labels = t_detail.get("labels") or {}
-                fg = t_detail.get("foreground") if isinstance(t_detail.get("foreground"), dict) else {}
-                fg_name = str(fg.get("name") or "").strip()
-                merged_terms[addr] = {
-                    "address": addr,
-                    "agent": st_app or t_detail.get("agent") or fg_name or "",
-                    "status": str(st_state).lower() if st_state else "",
-                    "title": str(t_detail.get("title") or "").strip(),
-                    "msg": str(st_msg or "").strip(),
-                    "cwd": str(fg.get("cwd") or t_detail.get("cwd") or ""),
-                    "turn": t_detail.get("turn"),
-                    "where": str(labels.get("where") or "").strip(),
-                    "space_id": str(labels.get("herdr.space") or "").strip(),
-                    "tab_id": str(labels.get("herdr.tab") or "").strip(),
-                }
+    # 2. Map panes, tabs, spaces from herdr-app ls (or reconstruct from hc labels if window closed)
+    pane_placement: dict[str, dict[str, Any]] = {}
+    spaces_catalog: dict[str, dict[str, Any]] = {}
+    spaces_order: list[str] = []
 
-    # Track spaces per hc_host
-    spaces_by_host: dict[str, list[dict[str, Any]]] = {h: [] for h in hc_hosts_order}
-    assigned_addrs: set[str] = set()
-
-    def normalize_hc_id(raw_id: str, host_key: str) -> str:
-        val = (raw_id or "").strip()
-        if not val or host_key == "local" or "/" in val or val.startswith("hc-"):
-            return val
-        return f"{host_key}/{val}"
-
-    def build_hc_agent(
-        addr: str,
-        host_key: str,
-        ws_id: str,
-        ws_num: int,
-        ws_label: str,
-        tab_id: str,
-        focused: bool,
-        fallback_app: str = "",
-        fallback_status: str = "",
-        fallback_name: str = "",
-    ) -> dict[str, Any] | None:
-        tinfo = merged_terms.get(addr, {})
-        raw_status = (fallback_status or tinfo.get("status") or "").lower()
-        if raw_status == "error":
-            status = "blocked"
-        elif raw_status in ("blocked", "working", "idle", "done"):
-            status = raw_status
-        else:
-            status = "idle"
-
-        agent_name = (fallback_app or tinfo.get("agent") or "shell").strip()
-        norm_ws_id = normalize_hc_id(ws_id or str(tinfo.get("space_id") or ""), host_key)
-        norm_tab_id = normalize_hc_id(tab_id or str(tinfo.get("tab_id") or ""), host_key)
-
-        raw_title = fallback_name or tinfo.get("title") or ""
-        clean_title = strip_agent_title(raw_title)
-        if not clean_title and tinfo.get("msg"):
-            first_line = tinfo["msg"].splitlines()[0].strip()
-            clean_title = (first_line[:68] + "…") if len(first_line) > 69 else first_line
-        if not clean_title:
-            clean_title = tinfo.get("where") or ws_label or agent_name
-
-        cwd = shorten_cwd(tinfo.get("cwd") or "", home)
-        turn = tinfo.get("turn")
-        hmeta = hc_host_info[host_key]
-
-        return {
-            "key": f"hc:{hmeta['id']}:{addr}",
-            "backend": "hc",
-            "machine_id": hmeta["id"],
-            "machine_label": hmeta["label"],
-            "machine_short": hmeta["short_label"],
-            "is_local": hmeta["isLocal"],
-            "workspace_id": norm_ws_id,
-            "workspace_number": ws_num,
-            "workspace_label": ws_label,
-            "tab_id": norm_tab_id,
-            "pane_id": addr,
-            "agent": agent_name,
-            "agent_status": status,
-            "title": clean_title,
-            "subtitle": f"{ws_label}" if ws_label and ws_label != clean_title else "",
-            "cwd": cwd,
-            "context": f"turn {turn}" if turn is not None else "",
-            "limit": "",
-            "cache": "",
-            "focused": focused,
-        }
-
-    # First populate spaces from herdr-app ls if available
-    if app_data and isinstance(app_data.get("spaces"), list):
-        host_ws_counter: dict[str, int] = {}
-        for sp in app_data["spaces"]:
+    if app_running:
+        for sp_idx, sp in enumerate(app_ls.get("spaces") or [], start=1):
             if not isinstance(sp, dict):
                 continue
             sp_machine = str(sp.get("machine") or "").strip() or "local"
-            if sp_machine not in hc_host_info:
-                hc_hosts_order.append(sp_machine)
-                hc_host_info[sp_machine] = {
+            if sp_machine not in machines_meta:
+                machines_order.append(sp_machine)
+                machines_meta[sp_machine] = {
+                    "id": sp_machine,
+                    "name": sp_machine,
+                    "label": sp_machine,
+                    "short_label": sp_machine,
                     "host": sp_machine,
-                    "id": f"hc:{sp_machine}",
-                    "short_label": f"hc · {sp_machine}",
-                    "label": f"Herdr App · {sp_machine}",
                     "target": sp_machine,
                     "isLocal": sp_machine == "local",
+                    "state": "connected",
                     "reachable": True,
+                    "needs_login": False,
+                    "version": "",
+                    "linger": False,
                 }
-                spaces_by_host[sp_machine] = []
-
-            host_ws_counter[sp_machine] = host_ws_counter.get(sp_machine, 0) + 1
-            ws_num = host_ws_counter[sp_machine]
-            ws_id = normalize_hc_id(str(sp.get("id") or f"hc-space-{ws_num}"), sp_machine)
-            ws_label = str(sp.get("name") or ws_id).strip()
-            ws_focused = bool(sp.get("active"))
-            ws_folder = shorten_cwd(str(sp.get("folder") or ""), home)
-
-            ws_agents: list[dict[str, Any]] = []
-            pane_count = 0
+            raw_sp_id = str(sp.get("id") or f"space-{sp_idx}")
+            sp_key = raw_sp_id if (sp_machine == "local" or "/" in raw_sp_id) else f"{sp_machine}/{raw_sp_id}"
+            sp_name = str(sp.get("name") or raw_sp_id).strip()
+            sp_active = bool(sp.get("active"))
+            sp_folder = shorten_cwd(str(sp.get("folder") or ""), home)
             tabs = sp.get("tabs") or []
-            for tab in tabs:
-                tab_id = normalize_hc_id(str(tab.get("id") or ""), sp_machine)
-                tab_active = bool(tab.get("active"))
-                for term_entry in tab.get("terminals") or []:
-                    pane_count += 1
-                    addr = str(term_entry.get("terminal") or "").strip()
-                    if not addr or addr in assigned_addrs:
-                        continue
-                    assigned_addrs.add(addr)
-                    ag = build_hc_agent(
-                        addr=addr,
-                        host_key=sp_machine,
-                        ws_id=ws_id,
-                        ws_num=ws_num,
-                        ws_label=ws_label,
-                        tab_id=tab_id,
-                        focused=ws_focused and tab_active,
-                        fallback_app=str(term_entry.get("app") or ""),
-                        fallback_status=str(term_entry.get("status") or ""),
-                        fallback_name=str(term_entry.get("name") or ""),
-                    )
-                    if ag is not None:
-                        if not ag["cwd"] and ws_folder:
-                            ag["cwd"] = ws_folder
-                        ws_agents.append(ag)
 
-            real_hc_agents = [
-                ag for ag in ws_agents
-                if ag["agent"].lower() not in ("shell", "zsh", "bash", "fish", "sh")
-                or bool(merged_terms.get(ag["pane_id"], {}).get("status"))
-            ]
-            if real_hc_agents:
-                ws_agents = real_hc_agents
-            elif len(ws_agents) > 1:
-                ws_agents = ws_agents[:1]
-
-            ws_agents.sort(key=lambda item: (STATUS_PRIORITY.get(item["agent_status"], 9), item["pane_id"]))
-            if ws_agents or include_empty_spaces:
-                ws_status = ws_agents[0]["agent_status"] if ws_agents else "none"
-                spaces_by_host[sp_machine].append(
-                    {
-                        "workspace_id": ws_id,
-                        "number": ws_num,
-                        "label": ws_label,
-                        "focused": ws_focused,
-                        "pane_count": max(pane_count, len(ws_agents)),
-                        "tab_count": len(tabs) or 1,
-                        "agent_status": ws_status,
-                        "agents": ws_agents,
-                    }
-                )
-
-    # Also include any remaining live terminals in spaces from hc ls / terminals.json not covered by herdr-app ls
-    fallback_groups: dict[tuple[str, str], list[str]] = {}
-    for addr, tinfo in merged_terms.items():
-        if addr in assigned_addrs:
-            continue
-        if not (tinfo.get("status") or tinfo.get("where") or tinfo.get("space_id")):
-            continue
-        host_key = addr.split("/", 1)[0] if "/" in addr else "local"
-        if host_key not in hc_host_info:
-            hc_hosts_order.append(host_key)
-            hc_host_info[host_key] = {
-                "host": host_key,
-                "id": f"hc:{host_key}",
-                "short_label": f"hc · {host_key}",
-                "label": f"Herdr App · {host_key}",
-                "target": host_key,
-                "isLocal": host_key == "local",
-                "reachable": True,
+            spaces_order.append(sp_key)
+            spaces_catalog[sp_key] = {
+                "space_id": sp_key,
+                "raw_space_id": raw_sp_id,
+                "order": sp_idx,
+                "name": sp_name,
+                "machine_id": sp_machine,
+                "active": sp_active,
+                "folder": sp_folder,
+                "tab_count": len(tabs),
+                "pane_count": 0,
             }
-            spaces_by_host[host_key] = []
-        where = tinfo.get("where") or "Herdr App"
-        space_name = where.split(" / ", 1)[0].strip() or "Herdr App"
-        fallback_groups.setdefault((host_key, space_name), []).append(addr)
 
-    for (host_key, space_name), addrs in fallback_groups.items():
-        ws_num = len(spaces_by_host[host_key]) + 1
-        first_info = merged_terms.get(addrs[0], {})
-        raw_sp_id = str(first_info.get("space_id") or "")
-        ws_id = normalize_hc_id(raw_sp_id, host_key) if raw_sp_id else f"hc-{host_key}-{ws_num}"
-        ws_agents = []
-        for addr in addrs:
-            tinfo = merged_terms.get(addr, {})
-            ag = build_hc_agent(
-                addr=addr,
-                host_key=host_key,
-                ws_id=ws_id,
-                ws_num=ws_num,
-                ws_label=space_name,
-                tab_id=str(tinfo.get("tab_id") or ""),
-                focused=False,
-            )
-            if ag is not None:
-                ws_agents.append(ag)
-        real_hc_agents = [
-            ag for ag in ws_agents
-            if ag["agent"].lower() not in ("shell", "zsh", "bash", "fish", "sh")
-            or bool(merged_terms.get(ag["pane_id"], {}).get("status"))
-        ]
-        if real_hc_agents:
-            ws_agents = real_hc_agents
-        elif len(ws_agents) > 1:
-            ws_agents = ws_agents[:1]
-        ws_agents.sort(key=lambda item: (STATUS_PRIORITY.get(item["agent_status"], 9), item["pane_id"]))
-        if ws_agents:
-            spaces_by_host[host_key].append(
-                {
-                    "workspace_id": ws_id,
-                    "number": ws_num,
-                    "label": space_name,
-                    "focused": False,
-                    "pane_count": len(ws_agents),
+            for tb_idx, tb in enumerate(tabs, start=1):
+                if not isinstance(tb, dict):
+                    continue
+                raw_tb_id = str(tb.get("id") or f"tab-{tb_idx}")
+                tb_key = raw_tb_id if (sp_machine == "local" or "/" in raw_tb_id) else f"{sp_machine}/{raw_tb_id}"
+                tb_name = str(tb.get("name") or str(tb_idx)).strip()
+                tb_active = bool(tb.get("active"))
+                tb_settled = bool(tb.get("settled"))
+                t_entries = tb.get("terminals") or []
+                spaces_catalog[sp_key]["pane_count"] += len(t_entries)
+
+                for tm in t_entries:
+                    if not isinstance(tm, dict):
+                        continue
+                    t_addr = str(tm.get("terminal") or "").strip()
+                    if not t_addr:
+                        continue
+                    pane_id = str(tm.get("pane") or "").strip()
+                    is_foc = bool(
+                        (focused_pane_id and pane_id == focused_pane_id)
+                        or (focused_agent_addr and t_addr == focused_agent_addr)
+                        or (not focused_pane_id and sp_active and tb_active)
+                    )
+                    pane_placement[t_addr] = {
+                        "space_id": sp_key,
+                        "space_name": sp_name,
+                        "space_order": sp_idx,
+                        "space_folder": sp_folder,
+                        "space_active": sp_active,
+                        "machine_id": sp_machine,
+                        "tab_id": tb_key,
+                        "tab_name": tb_name,
+                        "tab_index": tb_idx,
+                        "tab_active": tb_active,
+                        "tab_settled": tb_settled,
+                        "pane_id": pane_id,
+                        "focused": is_foc,
+                        "app_hint": str(tm.get("app") or ""),
+                        "status_hint": str(tm.get("status") or ""),
+                        "name_hint": str(tm.get("name") or ""),
+                        "sub_agents_hint": [str(x) for x in (tm.get("sub_agents") or []) if x],
+                    }
+    else:
+        # Reconstruct spaces from terminal labels when Herdr App window is closed
+        for addr, term in live_terms.items():
+            labels = term.get("labels") or {}
+            raw_sp_id = str(labels.get("herdr.space") or "").strip()
+            where = str(labels.get("where") or "").strip()
+            if not raw_sp_id and not where:
+                continue
+            m_id = addr.split("/", 1)[0] if "/" in addr else "local"
+            where_parts = [p.strip() for p in where.split(" / ", 1)] if where else []
+            sp_name = where_parts[0] if where_parts and where_parts[0] else (raw_sp_id or m_id)
+            tb_name = where_parts[1] if len(where_parts) > 1 else "1"
+            sp_base = raw_sp_id or f"label:{sp_name}"
+            sp_key = sp_base if (m_id == "local" or "/" in sp_base) else f"{m_id}/{sp_base}"
+            raw_tb_id = str(labels.get("herdr.tab") or "")
+            tb_key = raw_tb_id if (not raw_tb_id or m_id == "local" or "/" in raw_tb_id) else f"{m_id}/{raw_tb_id}"
+
+            if sp_key not in spaces_catalog:
+                spaces_order.append(sp_key)
+                spaces_catalog[sp_key] = {
+                    "space_id": sp_key,
+                    "raw_space_id": raw_sp_id,
+                    "order": len(spaces_order),
+                    "name": sp_name,
+                    "machine_id": m_id,
+                    "active": False,
+                    "folder": shorten_cwd(str(term.get("cwd") or ""), home),
                     "tab_count": 1,
-                    "agent_status": ws_agents[0]["agent_status"],
-                    "agents": ws_agents,
+                    "pane_count": 0,
+                }
+            spaces_catalog[sp_key]["pane_count"] += 1
+            pane_placement[addr] = {
+                "space_id": sp_key,
+                "space_name": sp_name,
+                "space_order": spaces_catalog[sp_key]["order"],
+                "space_folder": spaces_catalog[sp_key]["folder"],
+                "space_active": False,
+                "machine_id": m_id,
+                "tab_id": tb_key,
+                "tab_name": tb_name,
+                "tab_index": 1,
+                "tab_active": False,
+                "tab_settled": False,
+                "pane_id": "",
+                "focused": False,
+                "app_hint": "",
+                "status_hint": "",
+                "name_hint": "",
+                "sub_agents_hint": [],
+            }
+
+    # 3. Build parent -> children map among live terminals
+    children_by_parent: dict[str, list[str]] = {}
+    resolved_parent_of: dict[str, str] = {}
+    for addr, term in live_terms.items():
+        p_addr = resolve_parent_addr(term.get("parent"), addr)
+        if p_addr and p_addr in live_terms and p_addr != addr:
+            resolved_parent_of[addr] = p_addr
+            children_by_parent.setdefault(p_addr, []).append(addr)
+
+    # Also merge sub_agents hints from herdr-app ls if any child wasn't linked via parent
+    for p_addr, pl in pane_placement.items():
+        for sa in pl.get("sub_agents_hint") or []:
+            sa_norm = sa if sa in live_terms else (f"{pl['machine_id']}/{sa}" if f"{pl['machine_id']}/{sa}" in live_terms else "")
+            if sa_norm and sa_norm != p_addr and sa_norm not in resolved_parent_of:
+                resolved_parent_of[sa_norm] = p_addr
+                children_by_parent.setdefault(p_addr, []).append(sa_norm)
+
+    # 4. Identify listed pane agents (like `agents()` in Herdr App) + state timestamp tracking
+    attention_map = view_json.get("attention") if isinstance(view_json.get("attention"), dict) else {}
+    listed_status: dict[str, str] = {}
+    parsed_by_addr: dict[str, dict[str, Any]] = {}
+
+    for addr, term in live_terms.items():
+        pl = pane_placement.get(addr)
+        att_entry = attention_map.get(addr) if isinstance(attention_map, dict) else None
+        labels = term.get("labels") or {}
+        turn_val = int(term.get("turn") or 0)
+        seen_str = str(labels.get("herdr.seen") or "")
+        seen_done = False
+        if isinstance(att_entry, dict) and "seen" in att_entry:
+            seen_done = bool(att_entry.get("seen"))
+        elif seen_str.isdigit():
+            seen_done = turn_val <= int(seen_str)
+        pinfo = parse_terminal_status(
+            term,
+            fallback_app=(pl or {}).get("app_hint", ""),
+            app_effective_status=(pl or {}).get("status_hint", ""),
+            seen_done=seen_done,
+        )
+        parsed_by_addr[addr] = pinfo
+        if pl is not None and pinfo["is_agent"]:
+            # Filter settled tabs unless they need attention (blocked/done) or include_settled is True
+            if pl["tab_settled"] and not include_settled and pinfo["section_status"] not in ("blocked", "done"):
+                continue
+            listed_status[addr] = pinfo["section_status"]
+
+    # Update persisted state-change timestamps (port of `track()` in `mods/agents/main.js`)
+    tracker_dirty = False
+    for addr, term in live_terms.items():
+        pinfo = parsed_by_addr[addr]
+        # Done and idle share tracking bucket so merely looking at a finished agent doesn't reset its age
+        norm_s = "idle" if pinfo["section_status"] == "done" else pinfo["section_status"]
+        hc_ts = int(term.get("status_ms") or term.get("created_ms") or now_ms)
+        prev = tracker.get(addr)
+        if not prev:
+            tracker[addr] = {"s": norm_s, "at": hc_ts}
+            tracker_dirty = True
+        elif prev.get("s") != norm_s:
+            use_ts = hc_ts if hc_ts >= int(prev.get("at") or 0) else now_ms
+            tracker[addr] = {"s": norm_s, "at": use_ts}
+            tracker_dirty = True
+
+    # Prune dead entries older than 14 days
+    if tracker_dirty and live_terms:
+        cutoff = now_ms - 14 * 86400 * 1000
+        for k in list(tracker.keys()):
+            if k not in live_terms and int(tracker[k].get("at") or 0) < cutoff:
+                tracker.pop(k, None)
+
+    def kid_effective_status(k_addr: str) -> str:
+        if k_addr in listed_status:
+            return listed_status[k_addr]
+        pinfo = parsed_by_addr.get(k_addr)
+        if not pinfo:
+            return "idle"
+        st = pinfo["raw_state"]
+        if st == "error":
+            return "blocked"
+        if st == "done":
+            return "idle"
+        return st if st in RANK else "idle"
+
+    def build_sub_tree(parent_addr: str, lead: list[str] | None = None, visited: set[str] | None = None) -> list[dict[str, Any]]:
+        lead = lead or []
+        visited = visited or {parent_addr}
+        kids = [k for k in children_by_parent.get(parent_addr, []) if k in live_terms and k not in visited]
+        out: list[dict[str, Any]] = []
+        for idx, k_addr in enumerate(kids):
+            is_last = idx == len(kids) - 1
+            k_term = live_terms[k_addr]
+            k_pinfo = parsed_by_addr[k_addr]
+            k_st = kid_effective_status(k_addr)
+            k_pl = pane_placement.get(k_addr)
+            k_changed = int((tracker.get(k_addr) or {}).get("at") or k_term.get("status_ms") or k_term.get("created_ms") or now_ms)
+            k_title = (
+                str(k_term.get("name") or "").strip()
+                or str(k_term.get("template") or "").strip()
+                or clean_agent_title(k_pinfo["status_title"] or str(k_term.get("title") or ""))
+                or k_pinfo["agent_short"]
+                or k_addr
+            )
+            branch = lead + ["└" if is_last else "├"]
+            out.append(
+                {
+                    "address": k_addr,
+                    "pane_id": (k_pl or {}).get("pane_id", ""),
+                    "has_pane": k_addr in listed_status,
+                    "agent": k_pinfo["agent_short"],
+                    "title": k_title,
+                    "msg": k_pinfo["msg"],
+                    "agent_status": k_st,
+                    "raw_state": k_pinfo["raw_state"],
+                    "status_kind": k_pinfo["kind"],
+                    "changed_ms": k_changed,
+                    "duration": format_duration(now_ms - k_changed),
+                    "focused": bool((k_pl or {}).get("focused", False)),
+                    "tree_prefix": "".join(
+                        ("  " if seg == "" else seg + ("─ " if j == len(branch) - 1 else " "))
+                        for j, seg in enumerate(branch)
+                    ),
+                    "depth": len(branch),
                 }
             )
+            next_visited = set(visited) | {k_addr}
+            out.extend(build_sub_tree(k_addr, lead + ["" if is_last else "│"], next_visited))
+        return out
 
-    # Build final machine objects for hc hosts
-    results: list[dict[str, Any]] = []
-    for host_key in hc_hosts_order:
-        hmeta = hc_host_info[host_key]
-        ws_list = spaces_by_host.get(host_key) or []
-        counts = {"total": 0, "blocked": 0, "working": 0, "idle": 0, "done": 0, "unknown": 0}
-        for ws in ws_list:
-            for ag in ws.get("agents") or []:
-                st = ag["agent_status"] if ag["agent_status"] in counts else "unknown"
-                counts["total"] += 1
-                counts[st] += 1
+    # Nested sub-agents are hidden from top-level rows unless explicitly pinned
+    nested_addrs: set[str] = set()
+    sub_trees_by_parent: dict[str, list[dict[str, Any]]] = {}
+    for addr in list(listed_status.keys()):
+        stree = build_sub_tree(addr)
+        if stree:
+            sub_trees_by_parent[addr] = stree
+            for node in stree:
+                nested_addrs.add(node["address"])
 
-        results.append(
-            {
-                "id": hmeta["id"],
-                "label": hmeta["label"],
-                "short_label": hmeta["short_label"],
-                "target": hmeta["target"],
-                "session": "default",
-                "isLocal": hmeta["isLocal"],
-                "backend": "hc",
-                "reachable": hmeta["reachable"],
-                "counts": counts,
-                "workspaces": ws_list,
-            }
-        )
+    top_agent_addrs: list[str] = []
+    for addr in listed_status:
+        labels = (live_terms[addr].get("labels") or {})
+        is_pinned = bool(labels.get("herdr.pinned"))
+        if is_pinned or addr not in nested_addrs:
+            top_agent_addrs.append(addr)
 
-    return results
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Collect Herdr multi-machine fleet status")
-    parser.add_argument("--include-hc", default="1", help="1 to query hc (herdr-core), 0 to skip")
-    parser.add_argument("--include-remote", default="1", help="1 to query remote SSH machines, 0 for local only")
-    parser.add_argument("--include-empty-spaces", default="1", help="1 to include workspaces without agents")
-    parser.add_argument("--timeout", type=float, default=3.5, help="Per-machine timeout in seconds")
-    args = parser.parse_args()
-
-    include_hc = str(args.include_hc).lower() in ("1", "true", "yes", "on")
-    include_remote = str(args.include_remote).lower() in ("1", "true", "yes", "on")
-    include_empty_spaces = str(args.include_empty_spaces).lower() in ("1", "true", "yes", "on")
-    home = os.environ.get("HOME", "")
-
-    machines_cfg = get_configured_machines(include_remote=include_remote, timeout=2.0)
-
-    machines_out: list[dict[str, Any]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(2, len(machines_cfg) + 1)) as pool:
-        futures = [
-            pool.submit(fetch_machine, m, args.timeout, home, include_empty_spaces)
-            for m in machines_cfg
-        ]
-        hc_future = (
-            pool.submit(fetch_hc_machines, args.timeout, home, include_remote, include_empty_spaces)
-            if include_hc
-            else None
-        )
-
-        for fut in futures:
-            machines_out.append(fut.result())
-
-        if hc_future is not None:
-            for hc_m in hc_future.result():
-                machines_out.append(hc_m)
-
-    totals = {
-        "machines_total": len(machines_out),
-        "machines_reachable": sum(1 for m in machines_out if m.get("reachable")),
-        "workspaces": sum(len(m.get("workspaces") or []) for m in machines_out),
-        "agents": sum(m["counts"]["total"] for m in machines_out),
-        "blocked": sum(m["counts"]["blocked"] for m in machines_out),
-        "working": sum(m["counts"]["working"] for m in machines_out),
-        "idle": sum(m["counts"]["idle"] for m in machines_out),
-        "done": sum(m["counts"]["done"] for m in machines_out),
-    }
-
-    flat_agents: list[dict[str, Any]] = []
-    for m in machines_out:
-        for ws in m.get("workspaces") or []:
-            for ag in ws.get("agents") or []:
-                flat_agents.append(ag)
-
-    flat_agents.sort(
-        key=lambda item: (
-            STATUS_PRIORITY.get(item["agent_status"], 9),
-            0 if item["is_local"] else 1,
-            item["machine_short"],
-            item["workspace_number"],
-            item["pane_id"],
+    # Preserve Herdr App space/tab natural order before priority sorting
+    top_agent_addrs.sort(
+        key=lambda a: (
+            pane_placement[a]["space_order"],
+            pane_placement[a]["tab_index"],
+            a,
         )
     )
 
+    # Count top-level agents per tab for title disambiguation (`mods/agents/main.js` lines 238-302)
+    tab_agent_counts: dict[str, int] = {}
+    for addr in top_agent_addrs:
+        tid = pane_placement[addr]["tab_id"]
+        if tid:
+            tab_agent_counts[tid] = tab_agent_counts.get(tid, 0) + 1
+
+    raw_detail_by_addr: dict[str, str] = {}
+    for addr in top_agent_addrs:
+        term = live_terms[addr]
+        pl = pane_placement[addr]
+        pinfo = parsed_by_addr[addr]
+        raw_t = pinfo["status_title"] or pl["name_hint"] or str(term.get("title") or "")
+        cleaned_t = clean_agent_title(raw_t)
+        telling = is_telling_title(raw_t, cleaned_t, addr, pinfo["program_raw"], pinfo["program_key"])
+        many_in_tab = tab_agent_counts.get(pl["tab_id"], 0) > 1
+        tb_name = pl["tab_name"]
+        tb_is_named = bool(tb_name) and not tb_name.isdigit() and tb_name.lower() not in (
+            pinfo["program_raw"].lower(),
+            pinfo["program_key"].lower(),
+            pinfo["agent_short"].lower(),
+        )
+        if many_in_tab:
+            lbl = cleaned_t if telling else (tb_name if tb_is_named else tb_name)
+        else:
+            lbl = tb_name if tb_is_named else (cleaned_t if telling else tb_name)
+        raw_detail_by_addr[addr] = lbl
+
+    detail_by_addr: dict[str, str] = {}
+    seen_space_detail: dict[tuple[str, str], int] = {}
+    for addr in top_agent_addrs:
+        sp_name = pane_placement[addr]["space_name"]
+        lbl = raw_detail_by_addr[addr]
+        det = "" if lbl.isdigit() else lbl
+        detail_by_addr[addr] = det
+        key = (sp_name, det)
+        seen_space_detail[key] = seen_space_detail.get(key, 0) + 1
+
+    for addr in top_agent_addrs:
+        sp_name = pane_placement[addr]["space_name"]
+        if not detail_by_addr[addr] and seen_space_detail.get((sp_name, ""), 0) > 1:
+            detail_by_addr[addr] = raw_detail_by_addr[addr]
+
+    # Build full agent cards
+    agent_items_by_addr: dict[str, dict[str, Any]] = {}
+    for seq_idx, addr in enumerate(top_agent_addrs):
+        term = live_terms[addr]
+        pl = pane_placement[addr]
+        pinfo = parsed_by_addr[addr]
+        labels = term.get("labels") or {}
+        is_pinned = bool(labels.get("herdr.pinned"))
+        subs = sub_trees_by_parent.get(addr, [])
+
+        # Urgency promotion from live sub-agents (helper's `done` stays `idle` for parent rank)
+        own_rank = RANK.get(pinfo["section_status"], 1)
+        sub_ranks = [
+            RANK.get("idle" if s["agent_status"] == "done" else s["agent_status"], 1)
+            for s in subs
+        ]
+        urgency_rank = max([own_rank] + sub_ranks)
+        top_sub_status = ""
+        if subs:
+            best_sub = max(subs, key=lambda s: RANK.get(s["agent_status"], 0))
+            top_sub_status = best_sub["agent_status"]
+
+        changed_ms = int((tracker.get(addr) or {}).get("at") or term.get("status_ms") or term.get("created_ms") or now_ms)
+        fg = term.get("foreground") if isinstance(term.get("foreground"), dict) else {}
+        cwd = shorten_cwd(str(fg.get("cwd") or term.get("cwd") or pl["space_folder"] or ""), home)
+        turn = int(term.get("turn") or 0)
+        seen_turn_str = str(labels.get("herdr.seen") or "")
+        seen_turn = int(seen_turn_str) if seen_turn_str.isdigit() else turn
+
+        att_entry = attention_map.get(addr) if isinstance(attention_map, dict) else None
+        if isinstance(att_entry, dict) and "seen" in att_entry:
+            unseen = (not bool(att_entry.get("seen"))) and pinfo["section_status"] in ("blocked", "done")
+        else:
+            unseen = (turn > seen_turn) and pinfo["section_status"] in ("blocked", "done")
+
+        m_id = pl["machine_id"]
+        m_meta = machines_meta.get(m_id, machines_meta["local"])
+        det = detail_by_addr.get(addr, "")
+        sp_name = pl["space_name"]
+        msg = pinfo["msg"]
+        if msg and msg in (det, sp_name):
+            msg = ""
+
+        # Custom user hc labels (excluding internal herdr.* / agent-resume / where)
+        custom_tags = []
+        for lk, lv in labels.items():
+            if lk.startswith("herdr.") or lk in ("where", "agent-resume") or not lv:
+                continue
+            val_s = str(lv).strip()
+            if len(val_s) <= 24:
+                custom_tags.append(f"{lk}:{val_s}")
+
+        agent_items_by_addr[addr] = {
+            "key": f"hc:{addr}",
+            "address": addr,
+            "pane_id": pl["pane_id"],
+            "machine_id": m_id,
+            "machine_short": "" if m_meta["isLocal"] else m_meta["short_label"],
+            "machine_label": m_meta["label"],
+            "is_local": m_meta["isLocal"],
+            "space_id": pl["space_id"],
+            "space_order": pl["space_order"],
+            "space_name": sp_name,
+            "tab_id": pl["tab_id"],
+            "tab_name": pl["tab_name"],
+            "tab_settled": pl["tab_settled"],
+            "agent": pinfo["agent_short"],
+            "program_name": pinfo["program_raw"],
+            "agent_status": pinfo["section_status"],
+            "raw_state": pinfo["raw_state"],
+            "status_kind": pinfo["kind"],
+            "urgency_rank": urgency_rank,
+            "detail": det,
+            "title": f"{sp_name} · {det}" if (sp_name and det) else (sp_name or det or pinfo["agent_short"]),
+            "space_view_title": det or pinfo["agent_short"],
+            "msg": msg,
+            "progress": pinfo["progress"],
+            "cwd": cwd,
+            "turn": turn,
+            "unseen": unseen,
+            "pinned": is_pinned,
+            "keep": bool(term.get("keep")),
+            "focused": pl["focused"],
+            "changed_ms": changed_ms,
+            "duration": format_duration(now_ms - changed_ms),
+            "seq_order": seq_idx,
+            "tags": custom_tags[:3],
+            "sub_agents": subs,
+            "sub_count": len(subs),
+            "sub_top_status": top_sub_status,
+        }
+
+    # 5. Build Herdr App Priority groups: Pinned -> Needs you -> Done -> Working -> Idle
+    all_cards = list(agent_items_by_addr.values())
+    pinned_cards = [c for c in all_cards if c["pinned"]]
+    unpinned_cards = [c for c in all_cards if not c["pinned"]]
+
+    pinned_cards.sort(key=lambda c: (-c["urgency_rank"], -c["changed_ms"], c["seq_order"]))
+    unpinned_cards.sort(key=lambda c: (-c["urgency_rank"], -c["changed_ms"], c["seq_order"]))
+    priority_ordered = pinned_cards + unpinned_cards
+
+    priority_groups: list[dict[str, Any]] = []
+    if pinned_cards:
+        top_st = max(pinned_cards, key=lambda c: RANK.get(c["agent_status"], 0))["agent_status"]
+        priority_groups.append(
+            {
+                "id": "pinned",
+                "kind": "pinned",
+                "label": "Pinned",
+                "status": "",
+                "top_status": top_st,
+                "count": len(pinned_cards),
+                "agents": pinned_cards,
+            }
+        )
+
+    for rank_val in (4, 3, 2, 1):
+        sec_id, sec_label, sec_status = SECTION_LABELS[rank_val]
+        members = [c for c in unpinned_cards if c["urgency_rank"] == rank_val]
+        if members:
+            priority_groups.append(
+                {
+                    "id": f"sec-{sec_id}",
+                    "kind": sec_id,
+                    "label": sec_label,
+                    "status": sec_status,
+                    "top_status": sec_status,
+                    "count": len(members),
+                    "agents": members,
+                }
+            )
+
+    # 6. Build Grouped-by-Space groups (Pinned on top, then spaces in Herdr App order)
+    space_groups: list[dict[str, Any]] = []
+    if pinned_cards:
+        top_st = max(pinned_cards, key=lambda c: RANK.get(c["agent_status"], 0))["agent_status"]
+        space_groups.append(
+            {
+                "id": "pinned",
+                "kind": "pinned",
+                "space_id": "",
+                "machine_id": "",
+                "machine_short": "",
+                "label": "Pinned",
+                "active": False,
+                "pane_count": len(pinned_cards),
+                "top_status": top_st,
+                "count": len(pinned_cards),
+                "agents": pinned_cards,
+            }
+        )
+
+    unpinned_by_space: dict[str, list[dict[str, Any]]] = {}
+    for c in all_cards:
+        if not c["pinned"]:
+            unpinned_by_space.setdefault(c["space_id"], []).append(c)
+
+    for sp_key in spaces_order:
+        sp_meta = spaces_catalog[sp_key]
+        members = unpinned_by_space.get(sp_key, [])
+        if not members and not include_empty_spaces:
+            continue
+        members_sorted = sorted(members, key=lambda c: (-c["urgency_rank"], -c["changed_ms"], c["seq_order"]))
+        top_st = members_sorted[0]["agent_status"] if members_sorted else "idle"
+        m_meta = machines_meta.get(sp_meta["machine_id"], machines_meta["local"])
+        space_groups.append(
+            {
+                "id": f"sp-{sp_key}",
+                "kind": "space",
+                "space_id": sp_meta["raw_space_id"] or sp_key,
+                "full_space_id": sp_key,
+                "machine_id": sp_meta["machine_id"],
+                "machine_short": "" if m_meta["isLocal"] else m_meta["short_label"],
+                "label": sp_meta["name"],
+                "active": sp_meta["active"],
+                "folder": sp_meta["folder"],
+                "pane_count": sp_meta["pane_count"],
+                "top_status": top_st,
+                "count": len(members_sorted),
+                "agents": members_sorted,
+            }
+        )
+
+    # 7. Headless / background live terminals (not in herdr-app panes and not nested sub-agents)
+    headless_list: list[dict[str, Any]] = []
+    covered_live = set(pane_placement.keys()) | nested_addrs | set(resolved_parent_of.keys())
+    for addr, term in live_terms.items():
+        if addr in covered_live:
+            continue
+        pinfo = parsed_by_addr[addr]
+        m_id = addr.split("/", 1)[0] if "/" in addr else "local"
+        m_meta = machines_meta.get(m_id, machines_meta["local"])
+        changed_ms = int(term.get("status_ms") or term.get("created_ms") or now_ms)
+        fg = term.get("foreground") if isinstance(term.get("foreground"), dict) else {}
+        cwd = shorten_cwd(str(fg.get("cwd") or term.get("cwd") or ""), home)
+        t_name = (
+            str(term.get("name") or "").strip()
+            or clean_agent_title(pinfo["status_title"] or str(term.get("title") or ""))
+            or " ".join(str(x) for x in (term.get("argv") or [])[:2]).strip()
+            or pinfo["program_raw"]
+        )
+        headless_list.append(
+            {
+                "address": addr,
+                "machine_id": m_id,
+                "machine_short": "" if m_meta["isLocal"] else m_meta["short_label"],
+                "agent": pinfo["agent_short"],
+                "title": t_name,
+                "msg": pinfo["msg"],
+                "cwd": cwd,
+                "agent_status": pinfo["section_status"],
+                "raw_state": pinfo["raw_state"],
+                "keep": bool(term.get("keep")),
+                "duration": format_duration(now_ms - changed_ms),
+                "created_ms": int(term.get("created_ms") or 0),
+            }
+        )
+    headless_list.sort(key=lambda x: (-RANK.get(x["agent_status"], 1), -x["created_ms"], x["address"]))
+
+    # 8. Recent finished terminals (`hc ls --all`)
+    finished_raw.sort(key=lambda t: int(t.get("finished_ms") or t.get("created_ms") or 0), reverse=True)
+    finished_failed_total = 0
+    finished_items: list[dict[str, Any]] = []
+    for term in finished_raw:
+        exit_code = term.get("exit_code")
+        reason = str(term.get("reason") or "").strip()
+        failed = (exit_code is not None and int(exit_code) != 0) or reason in ("failed", "crashed")
+        if failed:
+            finished_failed_total += 1
+        if len(finished_items) >= 25:
+            continue
+        addr = str(term.get("address") or "")
+        m_id = addr.split("/", 1)[0] if "/" in addr else "local"
+        m_meta = machines_meta.get(m_id, machines_meta["local"])
+        fin_ms = int(term.get("finished_ms") or term.get("created_ms") or now_ms)
+        labels = term.get("labels") or {}
+        where = str(labels.get("where") or term.get("where") or "").strip()
+        t_name = (
+            str(term.get("name") or "").strip()
+            or clean_agent_title(str(term.get("title") or ""))
+            or " ".join(str(x) for x in (term.get("argv") or [])[:3]).strip()
+            or addr
+        )
+        finished_items.append(
+            {
+                "address": addr,
+                "machine_id": m_id,
+                "machine_short": "" if m_meta["isLocal"] else m_meta["short_label"],
+                "title": t_name,
+                "where": where,
+                "cwd": shorten_cwd(str(term.get("cwd") or ""), home),
+                "exit_code": exit_code,
+                "reason": reason or ("exit " + str(exit_code) if exit_code is not None else "exited"),
+                "failed": failed,
+                "ago": format_duration(now_ms - fin_ms),
+            }
+        )
+
+    # 9. Per-machine summary chips & global totals
+    machines_out: list[dict[str, Any]] = []
+    for m_id in machines_order:
+        m_meta = machines_meta[m_id]
+        m_cards = [c for c in priority_ordered if c["machine_id"] == m_id]
+        m_spaces = [sp for sp in spaces_catalog.values() if sp["machine_id"] == m_id]
+        m_counts = {
+            "total": len(m_cards),
+            "blocked": sum(1 for c in m_cards if c["agent_status"] == "blocked"),
+            "done": sum(1 for c in m_cards if c["agent_status"] == "done"),
+            "unseen_done": sum(1 for c in m_cards if c["agent_status"] == "done" and c["unseen"]),
+            "working": sum(1 for c in m_cards if c["agent_status"] == "working"),
+            "idle": sum(1 for c in m_cards if c["agent_status"] == "idle"),
+        }
+        machines_out.append(
+            {
+                **m_meta,
+                "space_count": len(m_spaces),
+                "counts": m_counts,
+            }
+        )
+
+    totals = {
+        "machines_total": len(machines_out),
+        "machines_reachable": sum(1 for m in machines_out if m["reachable"]),
+        "machines_needs_login": sum(1 for m in machines_out if m["needs_login"]),
+        "spaces": len(spaces_catalog),
+        "agents": len(priority_ordered),
+        "blocked": sum(1 for c in priority_ordered if c["agent_status"] == "blocked"),
+        "done": sum(1 for c in priority_ordered if c["agent_status"] == "done"),
+        "unseen_done": sum(1 for c in priority_ordered if c["agent_status"] == "done" and c["unseen"]),
+        "working": sum(1 for c in priority_ordered if c["agent_status"] == "working"),
+        "idle": sum(1 for c in priority_ordered if c["agent_status"] == "idle"),
+        "pinned": len(pinned_cards),
+        "headless": len(headless_list),
+        "finished": len(finished_raw),
+        "finished_failed": finished_failed_total,
+    }
+
+    # 10. Quick-launch metadata (`+ New` drawer)
+    agent_presets: list[dict[str, Any]] = []
+    seen_preset_keys: set[str] = set()
+    nm_agents = shared_json.get("new-menu.agents") if isinstance(shared_json.get("new-menu.agents"), dict) else {}
+    local_detected = nm_agents.get("") if isinstance(nm_agents.get(""), list) else []
+    for item in local_detected:
+        if not isinstance(item, dict):
+            continue
+        k = str(item.get("key") or "").strip()
+        nm = str(item.get("name") or k).strip()
+        argv = item.get("argv") if isinstance(item.get("argv"), list) else ([k] if k else [])
+        if k and k not in seen_preset_keys:
+            seen_preset_keys.add(k)
+            agent_presets.append({"key": k, "label": nm, "argv": [str(x) for x in argv]})
+
+    for k, lbl, argv in [
+        ("claude", "Claude Code", ["claude"]),
+        ("agy", "Antigravity", ["agy"]),
+        ("codex", "Codex", ["codex"]),
+        ("hermes", "Hermes", ["hermes"]),
+        ("shell", "Shell", []),
+    ]:
+        if k not in seen_preset_keys:
+            seen_preset_keys.add(k)
+            agent_presets.append({"key": k, "label": lbl, "argv": argv})
+
+    recent_folders: list[str] = []
+    for rec in (view_json.get("recent") or []):
+        if isinstance(rec, dict) and rec.get("folder"):
+            short_f = shorten_cwd(str(rec["folder"]), home)
+            if short_f and short_f not in recent_folders:
+                recent_folders.append(short_f)
+        if len(recent_folders) >= 6:
+            break
+    if "~" not in recent_folders:
+        recent_folders.append("~")
+
+    herdr_sort_pref = str(shared_json.get("agents.sort") or "priority")
+    if herdr_sort_pref not in ("priority", "grouped"):
+        herdr_sort_pref = "priority"
+
     payload = {
-        "ok": totals["machines_reachable"] > 0,
+        "ok": True,
+        "app_running": app_running,
+        "core_version": core_version,
+        "herdr_sort": herdr_sort_pref,
         "totals": totals,
         "machines": machines_out,
-        "agents": flat_agents,
+        "priority_groups": priority_groups,
+        "space_groups": space_groups,
+        "agents": priority_ordered,
+        "headless": headless_list,
+        "finished": finished_items,
+        "launch": {
+            "machines": [m["id"] for m in machines_out if m["reachable"]],
+            "agents": agent_presets,
+            "recent_folders": recent_folders,
+        },
     }
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    return payload, tracker_dirty
+
+
+def maybe_emit_notification(
+    script_dir: str,
+    addr: str,
+    prev_state: str,
+    new_term: dict[str, Any],
+    notify_mode: str,
+) -> None:
+    if notify_mode == "off":
+        return
+    pinfo = parse_terminal_status(new_term)
+    new_state = pinfo["raw_state"]
+    if new_state == prev_state:
+        return
+
+    should_notify = False
+    urgency = "normal"
+    if new_state in ("blocked", "error") and notify_mode in ("blocked", "all"):
+        should_notify = True
+        urgency = "critical" if new_state == "error" else "normal"
+    elif new_state == "done" and notify_mode == "all":
+        # Ignore unkept sub-agents without a space label (they report to their parent)
+        labels = new_term.get("labels") or {}
+        if not new_term.get("parent") or labels.get("herdr.space"):
+            should_notify = True
+
+    if not should_notify or is_herdr_app_focused():
+        return
+
+    labels = new_term.get("labels") or {}
+    where = str(labels.get("where") or "").strip()
+    m_prefix = addr.split("/", 1)[0] if "/" in addr else ""
+    loc = f"{where} ({m_prefix})" if (where and m_prefix) else (where or m_prefix or addr)
+
+    if new_state == "error":
+        badge = "Error"
+    elif new_state == "blocked":
+        kind_lbl = pinfo["kind"].capitalize() if pinfo["kind"] else "Needs you"
+        badge = f"Needs you · {kind_lbl}"
+    else:
+        badge = "Done"
+
+    summary = f"{pinfo['agent_short']} · {badge}"
+    msg = pinfo["msg"] or clean_agent_title(str(new_term.get("title") or ""))
+    body = f"{loc} — {msg}" if msg else loc
+
+    focus_script = os.path.join(script_dir, "focus-target")
+    if os.path.isfile(focus_script):
+        try:
+            subprocess.Popen(
+                [focus_script, "notify-agent", addr, summary, body, urgency],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception:
+            pass
+
+
+def watch_loop(args: argparse.Namespace, home: str, tracker_path: str, script_dir: str) -> int:
+    stop_requested = False
+
+    def handle_sig(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    tracker = load_state_tracker(tracker_path)
+    last_hash = ""
+    backoff = 1.0
+
+    while not stop_requested:
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                ["hc", "events", "--json"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+            assert proc.stdout is not None
+            ready, _, _ = select.select([proc.stdout], [], [], 5.0)
+            if not ready:
+                raise RuntimeError("hc events initial snapshot timed out")
+            first_line = proc.stdout.readline()
+            if not first_line:
+                raise RuntimeError("hc events closed before snapshot")
+
+            snap = json.loads(first_line)
+            terminals_by_addr: dict[str, dict[str, Any]] = {}
+            prev_states: dict[str, str] = {}
+            for item in snap.get("terminals") or []:
+                if isinstance(item, dict) and item.get("address"):
+                    addr = str(item["address"])
+                    terminals_by_addr[addr] = item
+                    if item.get("state") == "live":
+                        prev_states[addr] = parse_terminal_status(item)["raw_state"]
+
+            backoff = 1.0
+
+            def emit_if_changed(force: bool = False) -> None:
+                nonlocal last_hash
+                payload, dirty = build_fleet_payload(
+                    terminals_by_addr,
+                    home=home,
+                    tracker=tracker,
+                    include_empty_spaces=args.include_empty,
+                    include_settled=args.include_settled,
+                )
+                if dirty:
+                    save_state_tracker(tracker_path, tracker)
+                encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                digest = hashlib.blake2b(encoded.encode("utf-8"), digest_size=16).hexdigest()
+                if force or digest != last_hash:
+                    last_hash = digest
+                    sys.stdout.write(encoded + "\n")
+                    sys.stdout.flush()
+
+            emit_if_changed(force=True)
+
+            dirty_pending = False
+            next_flush_at = 0.0
+            last_periodic_check = time.monotonic()
+
+            while not stop_requested:
+                now = time.monotonic()
+                if dirty_pending:
+                    wait_s = max(0.0, next_flush_at - now)
+                else:
+                    wait_s = 3.0
+
+                rlist, _, _ = select.select([proc.stdout], [], [], wait_s)
+                if rlist:
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    msg = json.loads(line)
+                    method = msg.get("method")
+                    params = msg.get("params") or {}
+
+                    if method == "missed" or ("terminals" in msg and "method" not in msg):
+                        raw_list = params.get("terminals") if method == "missed" else msg.get("terminals")
+                        terminals_by_addr.clear()
+                        prev_states.clear()
+                        for item in raw_list or []:
+                            if isinstance(item, dict) and item.get("address"):
+                                addr = str(item["address"])
+                                terminals_by_addr[addr] = item
+                                if item.get("state") == "live":
+                                    prev_states[addr] = parse_terminal_status(item)["raw_state"]
+                        dirty_pending = True
+                        next_flush_at = time.monotonic() + 0.08
+                    elif method == "event":
+                        addr = str(params.get("terminal") or "")
+                        etype = str(params.get("type") or "")
+                        edata = params.get("data")
+                        if not addr or etype in ("size", "doc"):
+                            continue
+                        if etype == "created" and isinstance(edata, dict):
+                            terminals_by_addr[addr] = edata
+                            prev_states[addr] = parse_terminal_status(edata)["raw_state"]
+                        elif etype == "removed":
+                            terminals_by_addr.pop(addr, None)
+                            prev_states.pop(addr, None)
+                        else:
+                            cur_t = terminals_by_addr.get(addr)
+                            if cur_t is None:
+                                fetched = run_json_cmd(["hc", "get", addr, "--json"], timeout=1.2)
+                                if isinstance(fetched, dict) and fetched.get("address"):
+                                    cur_t = fetched
+                                    terminals_by_addr[addr] = cur_t
+                            if cur_t is not None and isinstance(edata, dict):
+                                old_st = prev_states.get(addr, parse_terminal_status(cur_t)["raw_state"])
+                                if etype == "status" and "status" not in edata and "state" in edata:
+                                    cur_t["status"] = edata
+                                    cur_t["status_ms"] = int(time.time() * 1000)
+                                else:
+                                    cur_t.update(edata)
+                                    if etype == "status" and "status_ms" not in edata:
+                                        cur_t["status_ms"] = int(time.time() * 1000)
+                                if etype == "finished":
+                                    cur_t["state"] = "finished"
+                                    prev_states.pop(addr, None)
+                                elif etype == "restarted":
+                                    cur_t["state"] = "live"
+                                if cur_t.get("state") == "live":
+                                    new_st = parse_terminal_status(cur_t)["raw_state"]
+                                    prev_states[addr] = new_st
+                                    if etype == "status":
+                                        maybe_emit_notification(script_dir, addr, old_st, cur_t, args.notify_mode)
+                        dirty_pending = True
+                        if next_flush_at <= time.monotonic():
+                            next_flush_at = time.monotonic() + 0.12
+                    elif method == "heartbeat":
+                        dirty_pending = True
+                        next_flush_at = time.monotonic()
+
+                now = time.monotonic()
+                if dirty_pending and now >= next_flush_at:
+                    dirty_pending = False
+                    last_periodic_check = now
+                    emit_if_changed(force=False)
+                elif not dirty_pending and (now - last_periodic_check) >= 4.0:
+                    # Catch pure window focus/tab/space changes in herdr-app (4 ms local socket check)
+                    last_periodic_check = now
+                    emit_if_changed(force=False)
+
+        except Exception:
+            if not stop_requested:
+                err_payload = {
+                    "ok": False,
+                    "app_running": False,
+                    "core_version": "",
+                    "herdr_sort": "priority",
+                    "totals": {
+                        "machines_total": 0,
+                        "machines_reachable": 0,
+                        "machines_needs_login": 0,
+                        "spaces": 0,
+                        "agents": 0,
+                        "blocked": 0,
+                        "done": 0,
+                        "unseen_done": 0,
+                        "working": 0,
+                        "idle": 0,
+                        "pinned": 0,
+                        "headless": 0,
+                        "finished": 0,
+                        "finished_failed": 0,
+                    },
+                    "machines": [],
+                    "priority_groups": [],
+                    "space_groups": [],
+                    "agents": [],
+                    "headless": [],
+                    "finished": [],
+                    "launch": {"machines": ["local"], "agents": [], "recent_folders": ["~"]},
+                }
+                sys.stdout.write(json.dumps(err_payload, separators=(",", ":")) + "\n")
+                sys.stdout.flush()
+                time.sleep(backoff)
+                backoff = min(backoff * 2.0, 10.0)
+        finally:
+            if proc is not None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=0.3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+    return 0
+
+
+def main() -> int:
+    ensure_path()
+    parser = argparse.ArgumentParser(description="Dux Herdr Fleet v2.0 collector & event bridge")
+    parser.add_argument("--watch", action="store_true", help="Stream live updates from `hc events --json`")
+    parser.add_argument("--include-empty-spaces", default="0", help="1 to include spaces without active agents")
+    parser.add_argument("--include-settled", default="0", help="1 to include settled tabs even when idle/working")
+    parser.add_argument(
+        "--notify-mode",
+        default="blocked",
+        choices=["blocked", "all", "off"],
+        help="Desktop alert policy when herdr-app is unfocused",
+    )
+    args = parser.parse_args()
+    args.include_empty = str(args.include_empty_spaces).lower() in ("1", "true", "yes", "on")
+    args.include_settled = str(args.include_settled).lower() in ("1", "true", "yes", "on")
+
+    demo_file = os.environ.get("DUX_HERDR_FLEET_DEMO_JSON", "").strip()
+    if demo_file and os.path.isfile(demo_file):
+        with open(demo_file, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        sys.stdout.write(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+        if args.watch:
+            while True:
+                time.sleep(60)
+        return 0
+
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    state_dir = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state"), "dux-herdr-fleet")
+    tracker_path = os.path.join(state_dir, "state-tracker.json")
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+
+    if args.watch:
+        return watch_loop(args, home, tracker_path, script_dir)
+
+    terms = fetch_events_snapshot(timeout=3.5)
+    if terms is None:
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "ok": False,
+                    "app_running": False,
+                    "totals": {
+                        "machines_total": 0,
+                        "machines_reachable": 0,
+                        "machines_needs_login": 0,
+                        "spaces": 0,
+                        "agents": 0,
+                        "blocked": 0,
+                        "done": 0,
+                        "unseen_done": 0,
+                        "working": 0,
+                        "idle": 0,
+                        "pinned": 0,
+                        "headless": 0,
+                        "finished": 0,
+                        "finished_failed": 0,
+                    },
+                    "machines": [],
+                    "priority_groups": [],
+                    "space_groups": [],
+                    "agents": [],
+                    "headless": [],
+                    "finished": [],
+                    "launch": {"machines": ["local"], "agents": [], "recent_folders": ["~"]},
+                },
+                separators=(",", ":"),
+            )
+            + "\n"
+        )
+        return 0
+
+    tracker = load_state_tracker(tracker_path)
+    payload, dirty = build_fleet_payload(
+        terms,
+        home=home,
+        tracker=tracker,
+        include_empty_spaces=args.include_empty,
+        include_settled=args.include_settled,
+    )
+    if dirty:
+        save_state_tracker(tracker_path, tracker)
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
     return 0
 
 

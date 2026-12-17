@@ -2,11 +2,116 @@
   "Dux Herdr Fleet": {
     "Dux Herdr Fleet": "Dux Herdr Fleet"
   },
-  "%1 agents · %2 spaces · %3/%4 hosts": {
-    "%1 agents · %2 spaces · %3/%4 hosts": "%1 agentes · %2 spaces · %3/%4 hosts"
+  "Real-time multi-machine agent fleet monitor and quick triage controller for Herdr Desktop App (`herdr-app`) and `herdr-core` (`hc`). Left-click opens the popout, right-click refreshes, middle-click focuses or opens Herdr.": {
+    "Real-time multi-machine agent fleet monitor and quick triage controller for Herdr Desktop App (`herdr-app`) and `herdr-core` (`hc`). Left-click opens the popout, right-click refreshes, middle-click focuses or opens Herdr.": "Monitor multimáquina en tiempo real y panel de triage rápido para Herdr Desktop App (`herdr-app`) y `herdr-core` (`hc`). Clic izquierdo abre el panel, clic derecho refresca y clic medio enfoca o abre Herdr."
   },
-  "%1 blocked": {
-    "%1 blocked": "%1 bloqueados"
+  "Bar pill counters": {
+    "Bar pill counters": "Contadores en la barra"
+  },
+  "Display per-state counts (blocked, done, working, idle) next to the Herdr logo instead of a single total": {
+    "Display per-state counts (blocked, done, working, idle) next to the Herdr logo instead of a single total": "Muestra las cuentas por estado (te necesita, listo, trabajando, en espera) junto al logo de Herdr en lugar de un único total"
+  },
+  "By state (blocked · done · working · idle)": {
+    "By state (blocked · done · working · idle)": "Por estado (bloqueados · listos · trabajando · en espera)"
+  },
+  "Active states only (blocked · done · working)": {
+    "Active states only (blocked · done · working)": "Solo estados activos (bloqueados · listos · trabajando)"
+  },
+  "Total agents": {
+    "Total agents": "Total de agentes"
+  },
+  "Herdr logo only": {
+    "Herdr logo only": "Solo logo de Herdr"
+  },
+  "Default agent grouping": {
+    "Default agent grouping": "Ordenamiento predeterminado"
+  },
+  "Priority matches Herdr's Agents section (Pinned → Needs you → Done → Working → Idle); Space groups agents by workspace": {
+    "Priority matches Herdr's Agents section (Pinned → Needs you → Done → Working → Idle); Space groups agents by workspace": "Prioridad replica la sección Agents de Herdr (Anclados → Te necesita → Listos → Trabajando → En espera); Por espacio agrupa por workspace"
+  },
+  "Priority (Herdr Agents order)": {
+    "Priority (Herdr Agents order)": "Prioridad (orden de Agents en Herdr)"
+  },
+  "Grouped by space": {
+    "Grouped by space": "Agrupado por espacio"
+  },
+  "Auto-collapse Idle when agents need you or are active": {
+    "Auto-collapse Idle when agents need you or are active": "Colapsar «En espera» cuando haya agentes activos o bloqueados"
+  },
+  "Starts the Idle section folded when there are blocked, done, or working agents above it": {
+    "Starts the Idle section folded when there are blocked, done, or working agents above it": "Inicia plegada la sección «En espera» cuando existen agentes que te necesitan, listos o trabajando arriba"
+  },
+  "Desktop alerts (when Herdr is unfocused)": {
+    "Desktop alerts (when Herdr is unfocused)": "Alertas de escritorio (con Herdr sin foco)"
+  },
+  "Posts clickable Dux Shell notifications from live `hc events` transitions while Herdr Desktop App does not hold window focus": {
+    "Posts clickable Dux Shell notifications from live `hc events` transitions while Herdr Desktop App does not hold window focus": "Envía notificaciones clicables de Dux Shell desde `hc events` en vivo cuando Herdr Desktop App no tiene el foco de ventana"
+  },
+  "Needs you & errors only": {
+    "Needs you & errors only": "Solo «Te necesita» y errores"
+  },
+  "Needs you, errors & finished turns": {
+    "Needs you, errors & finished turns": "«Te necesita», errores y turnos listos"
+  },
+  "Off": {
+    "Off": "Desactivadas"
+  },
+  "Show spaces without active agents": {
+    "Show spaces without active agents": "Mostrar espacios sin agentes activos"
+  },
+  "Includes open spaces in Grouped by space view even when they only run plain shells": {
+    "Includes open spaces in Grouped by space view even when they only run plain shells": "Incluye los espacios abiertos en la vista por espacio aunque solo tengan terminales de shell"
+  },
+  "Show settled tabs when idle or working": {
+    "Show settled tabs when idle or working": "Mostrar pestañas archivadas (settled) en espera o trabajando"
+  },
+  "Tabs tucked away with `tab.settle` stay hidden unless an agent needs you or finishes, or when enabled here": {
+    "Tabs tucked away with `tab.settle` stay hidden unless an agent needs you or finishes, or when enabled here": "Las pestañas guardadas con `tab.settle` permanecen ocultas salvo que un agente te necesite o termine, o al activar esta opción"
+  },
+  "Herdr Fleet": {
+    "Herdr Fleet": "Flota Herdr"
+  },
+  "No active Herdr agents": {
+    "No active Herdr agents": "No hay agentes activos en Herdr"
+  },
+  "Needs you": {
+    "Needs you": "Te necesita"
+  },
+  "Error": {
+    "Error": "Error"
+  },
+  "Done": {
+    "Done": "Listo"
+  },
+  "Working": {
+    "Working": "Trabajando"
+  },
+  "Idle": {
+    "Idle": "En espera"
+  },
+  "Unknown": {
+    "Unknown": "Desconocido"
+  },
+  "permission": {
+    "permission": "permiso"
+  },
+  "question": {
+    "question": "pregunta"
+  },
+  "auth": {
+    "auth": "acceso"
+  },
+  "error": {
+    "error": "error"
+  },
+  "Pinned": {
+    "Pinned": "Anclados"
+  },
+  "%1 needs you": {
+    "%1 needs you": "%1 te necesita"
+  },
+  "%1 done": {
+    "%1 done": "%1 listos"
   },
   "%1 working": {
     "%1 working": "%1 trabajando"
@@ -14,110 +119,121 @@
   "%1 idle": {
     "%1 idle": "%1 en espera"
   },
-  "%1 done": {
-    "%1 done": "%1 listos"
+  "herdr-core offline — start `hc`": {
+    "herdr-core offline — start `hc`": "herdr-core sin conexión — inicia `hc`"
   },
-  "All (%1)": {
-    "All (%1)": "Todas (%1)"
+  "%1/%2 hosts": {
+    "%1/%2 hosts": "%1/%2 máquinas"
   },
-  "· %1 spaces · %2 agents": {
-    "· %1 spaces · %2 agents": "· %1 spaces · %2 agentes"
+  "%1 spaces": {
+    "%1 spaces": "%1 spaces"
   },
-  "· offline": {
-    "· offline": "· sin conexión"
+  "live": {
+    "live": "en vivo"
   },
-  "agent": {
-    "agent": "agente"
-  },
-  "blocked": {
-    "blocked": "bloqueado"
-  },
-  "working": {
-    "working": "trabajando"
-  },
-  "idle": {
-    "idle": "en espera"
-  },
-  "done": {
-    "done": "listo"
-  },
-  "unknown": {
-    "unknown": "desconocido"
-  },
-  "1 pane": {
-    "1 pane": "1 panel"
-  },
-  "%1 panes": {
-    "%1 panes": "%1 paneles"
-  },
-  "No active agents across monitored machines": {
-    "No active agents across monitored machines": "No hay agentes activos en las máquinas monitoreadas"
-  },
-  "No active agents on this machine": {
-    "No active agents on this machine": "No hay agentes activos en esta máquina"
+  "syncing": {
+    "syncing": "sincronizando"
   },
   "Search agents, spaces, machines, cwd…": {
     "Search agents, spaces, machines, cwd…": "Buscar agentes, spaces, máquinas, ruta…"
   },
+  "Spaces": {
+    "Spaces": "Espacios"
+  },
+  "Priority": {
+    "Priority": "Prioridad"
+  },
+  "Launch in:": {
+    "Launch in:": "Lanzar en:"
+  },
+  "New space": {
+    "New space": "Nuevo espacio"
+  },
+  "New tab": {
+    "New tab": "Nueva pestaña"
+  },
+  "Background (hc)": {
+    "Background (hc)": "2.º plano (hc)"
+  },
+  "Optional name or prompt…": {
+    "Optional name or prompt…": "Nombre o tarea inicial opcional…"
+  },
+  "Start": {
+    "Start": "Iniciar"
+  },
+  "All": {
+    "All": "Todas"
+  },
+  "offline": {
+    "offline": "sin conexión"
+  },
+  "No active agents reporting status yet. Start an agent with `+` or open Herdr.": {
+    "No active agents reporting status yet. Start an agent with `+` or open Herdr.": "Aún no hay agentes activos reportando estado. Inicia uno con «+» o abre Herdr."
+  },
   "No agents match \"%1\"": {
-    "No agents match \"%1\"": "Ningún agente coincide con \"%1\""
+    "No agents match \"%1\"": "Ningún agente coincide con «%1»"
   },
-  "Monitors herdr agents and workspaces across your local machine, remote SSH machines (`herdr machine list`), and optionally the Herdr Desktop App (`hc` / `herdr-core`). Left-click opens the popout, right-click refreshes, middle-click focuses the herdr window.": {
-    "Monitors herdr agents and workspaces across your local machine, remote SSH machines (`herdr machine list`), and optionally the Herdr Desktop App (`hc` / `herdr-core`). Left-click opens the popout, right-click refreshes, middle-click focuses the herdr window.": "Supervisa agentes y spaces de herdr en tu máquina local, máquinas remotas por SSH (`herdr machine list`) y opcionalmente la nueva Herdr Desktop App (`hc` / `herdr-core`). Clic izquierdo abre el panel, clic derecho refresca, clic medio enfoca la ventana de herdr."
+  "No matching agents in this filter": {
+    "No matching agents in this filter": "No hay agentes en este filtro"
   },
-  "Monitor remote machines (SSH)": {
-    "Monitor remote machines (SSH)": "Monitorear máquinas remotas (SSH)"
+  "turn %1": {
+    "turn %1": "turno %1"
   },
-  "Queries all enabled machines in `herdr machine list` via `herdr --machine <host> api snapshot`": {
-    "Queries all enabled machines in `herdr machine list` via `herdr --machine <host> api snapshot`": "Consulta todas las máquinas habilitadas en `herdr machine list` mediante `herdr --machine <host> api snapshot`"
+  "Reading terminal screen…": {
+    "Reading terminal screen…": "Leyendo pantalla del terminal…"
   },
-  "Include Herdr Desktop App (hc)": {
-    "Include Herdr Desktop App (hc)": "Incluir Herdr Desktop App (hc)"
+  "(Empty terminal screen)": {
+    "(Empty terminal screen)": "(Pantalla del terminal vacía)"
   },
-  "Queries `herdr-app ls`, `herdr-core` state, and `hc ls --json` across local and remote `hc` machines": {
-    "Queries `herdr-app ls`, `herdr-core` state, and `hc ls --json` across local and remote `hc` machines": "Consulta `herdr-app ls`, el estado de `herdr-core` y `hc ls --json` en máquinas `hc` locales y remotas"
+  "Answer blocked prompt (Enter sends)…": {
+    "Answer blocked prompt (Enter sends)…": "Responder solicitud bloqueada (Enter envía)…"
   },
-  "Show spaces without active agents": {
-    "Show spaces without active agents": "Mostrar spaces sin agentes activos"
+  "Send reply or instruction…": {
+    "Send reply or instruction…": "Enviar respuesta o instrucción…"
   },
-  "Includes open workspaces in the tree even when they have no running agent": {
-    "Includes open workspaces in the tree even when they have no running agent": "Incluye en la lista los workspaces abiertos aunque no tengan un agente corriendo actualmente"
+  "Sending…": {
+    "Sending…": "Enviando…"
   },
-  "Bar pill label": {
-    "Bar pill label": "Texto en la barra"
+  "Send": {
+    "Send": "Enviar"
   },
-  "What counter to display next to the bar icon": {
-    "What counter to display next to the bar icon": "Qué contador mostrar junto al ícono en la barra"
+  "Sent to %1": {
+    "Sent to %1": "Enviado a %1"
   },
-  "Total agents (highlighted when active)": {
-    "Total agents (highlighted when active)": "Total de agentes (con alerta si hay activos)"
+  "Focus": {
+    "Focus": "Enfocar"
   },
-  "Breakdown (blocked / working / total)": {
-    "Breakdown (blocked / working / total)": "Desglose (bloqueados / trabajando / total)"
+  "Peek": {
+    "Peek": "Vistazo"
   },
-  "Blocked + working only": {
-    "Blocked + working only": "Solo bloqueados + trabajando"
+  "Interrupt": {
+    "Interrupt": "Interrumpir"
   },
-  "Icon only": {
-    "Icon only": "Solo ícono"
+  "Confirm kill?": {
+    "Confirm kill?": "¿Confirmar cierre?"
   },
-  "Refresh interval": {
-    "Refresh interval": "Intervalo de actualización"
+  "Kill": {
+    "Kill": "Terminar"
   },
-  "How often to poll machine snapshots (seconds)": {
-    "How often to poll machine snapshots (seconds)": "Con qué frecuencia consultar el estado de las máquinas (segundos)"
+  "Headless background (%1)": {
+    "Headless background (%1)": "En segundo plano sin panel (%1)"
   },
-  "sec": {
-    "sec": "seg"
+  "Open pane": {
+    "Open pane": "Abrir panel"
   },
-  "Background remote refresh": "Actualización remota en segundo plano",
-  "How often remote SSH machines are polled while the popout is closed, so the bar notices blocked agents elsewhere (0 = only while the popout is open)": "Cada cuánto se consultan las máquinas SSH remotas con el popout cerrado, para que la barra detecte agentes bloqueados en otras máquinas (0 = solo con el popout abierto)",
-  "Cross-machine switching": "Cambio entre máquinas",
-  "Off (focus on server + notification)": "Apagado (enfocar en servidor + aviso)",
-  "Clickable herdr notifications": "Notificaciones de herdr clicables",
-  "Replaces herdr notifications with copies that jump to the originating pane when clicked": "Sustituye las notificaciones de herdr por copias que, al hacer clic, saltan al pane de origen",
-  "herdr has no API to change the machine its window shows, so switching drives herdr's Go to picker. Kitty remote control (needs listen_on in kitty.conf) sends keys only to the herdr window and checks its screen before Enter. The virtual-keyboard options type into the focused window through a Wayland virtual keyboard and are opt-in. Off only focuses the pane on its server and notifies you.": "herdr no tiene API para cambiar la máquina que muestra su ventana, así que el cambio maneja su selector «Go to». El control remoto de kitty (requiere listen_on en kitty.conf) envía teclas solo a la ventana de herdr y revisa su pantalla antes de Enter. Las opciones de teclado virtual escriben en la ventana enfocada mediante un teclado virtual de Wayland y hay que activarlas a propósito. Apagado solo enfoca el pane en su servidor y te avisa.",
-  "Kitty remote control (recommended)": "Control remoto de kitty (recomendado)",
-  "Kitty, else Wayland virtual keyboard": "Kitty; si no, teclado virtual de Wayland",
-  "Wayland virtual keyboard only": "Solo teclado virtual de Wayland"
+  "Finished (%1 · %2 failed)": {
+    "Finished (%1 · %2 failed)": "Finalizados (%1 · %2 con error)"
+  },
+  "Finished (%1)": {
+    "Finished (%1)": "Finalizados (%1)"
+  },
+  "Clear all": {
+    "Clear all": "Limpiar todo"
+  },
+  "herdr-core (hc) is required": {
+    "herdr-core (hc) is required": "Se requiere herdr-core (hc)"
+  },
+  "Dux Herdr Fleet v2.0 is built natively for Herdr Desktop App and herdr-core (`hc`). Legacy `herdr` TUI is no longer used. Install `herdr-core` (`hc`) and `herdr-app`, then re-enable this plugin.": {
+    "Dux Herdr Fleet v2.0 is built natively for Herdr Desktop App and herdr-core (`hc`). Legacy `herdr` TUI is no longer used. Install `herdr-core` (`hc`) and `herdr-app`, then re-enable this plugin.": "Dux Herdr Fleet v2.0 está diseñado nativamente para Herdr Desktop App y herdr-core (`hc`). La antigua TUI `herdr` ya no se utiliza. Instala `herdr-core` (`hc`) y `herdr-app`, y vuelve a activar el plugin."
+  }
 }

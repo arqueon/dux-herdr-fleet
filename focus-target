@@ -1,1297 +1,618 @@
-#!/usr/bin/env bash
-# Focuses an agent pane, workspace, or notification target in herdr (local or remote machine)
-# or Herdr App (hc), and focuses the corresponding terminal or Herdr App window in Niri.
-#
-# Usage:
-#   focus-target agent <backend> <machine_id> <pane_id> [workspace_id] [tab_id] [workspace_label]
-#   focus-target workspace <backend> <machine_id> <workspace_id> [tab_id] [workspace_label]
-#   focus-target window [backend] [machine_id]
-#   focus-target notification <summary> <body>
-#   focus-target reemit-notification <summary> <body>
+#!/usr/bin/env python3
+"""Action & window controller for Dux Herdr Fleet v2.0 (duxHerdrFleet).
 
-set -u
+Drives Herdr Desktop App (`herdr-app`) and `herdr-core` (`hc`) directly without
+any legacy `herdr` TUI, kitty, or virtual-keyboard workarounds.
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-HERDR_SWITCHED_ENDPOINT=0
-HERDR_SWITCH_CONFIRMED=0
-HERDR_SWITCH_FAILED=0
-FOCUS_LOG="${XDG_STATE_HOME:-$HOME/.local/state}/dux-herdr-fleet/focus.log"
-mkdir -p "$(dirname "$FOCUS_LOG")" 2>/dev/null || FOCUS_LOG=/dev/null
-# Keep the log small: last ~400 lines.
-if [[ -f "$FOCUS_LOG" ]] && (( $(wc -l < "$FOCUS_LOG") > 600 )); then
-    tail -n 400 "$FOCUS_LOG" > "$FOCUS_LOG.tmp" 2>/dev/null && mv "$FOCUS_LOG.tmp" "$FOCUS_LOG"
-fi
-flog() { printf '%s %s\n' "$(date '+%F %T.%3N')" "$*" >> "$FOCUS_LOG" 2>/dev/null || true; }
-flog "focus-target $*"
-kind="${1:-window}"
-backend="${2:-herdr}"
-machine="${3:-local}"
-target_id="${4:-}"
-workspace_id="${5:-}"
-tab_id="${6:-}"
-workspace_label="${7:-}"
-first_pane_id=""
-if [[ "$kind" == "workspace" ]]; then
-    tab_id="${5:-}"
-    workspace_label="${6:-}"
-    first_pane_id="${7:-}"
-fi
+Subcommands:
+  focus-target window
+  focus-target agent <terminal_addr> [pane_id] [space_id] [tab_id]
+  focus-target space <space_id> [machine_id] [first_terminal]
+  focus-target focus-urgent
+  focus-target peek <terminal_addr>
+  focus-target keep-pane <terminal_addr> [place]
+  focus-target pin <terminal_addr> <true|false>
+  focus-target read <terminal_addr> [max_lines]
+  focus-target send <terminal_addr> <text> [--force]
+  focus-target interrupt <terminal_addr>
+  focus-target kill <terminal_addr>
+  focus-target rm <terminal_addr>
+  focus-target rm-all-finished
+  focus-target spawn <space|tab|bg> <machine> <argv_json> <folder> <name> <task>
+  focus-target app-cmd <palette|settings-machines>
+  focus-target notify-agent <terminal_addr> <summary> <body> [urgency]
+"""
 
-ensure_runtime_env() {
-    export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
-    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-    if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
-        local wsock
-        for wsock in "$XDG_RUNTIME_DIR"/wayland-*; do
-            if [[ -S "$wsock" ]]; then
-                export WAYLAND_DISPLAY
-                WAYLAND_DISPLAY="$(basename "$wsock")"
-                break
-            fi
-        done
-    fi
-    if [[ -z "${NIRI_SOCKET:-}" || ! -S "${NIRI_SOCKET:-}" ]]; then
-        local nsock
-        for nsock in $(ls -t "$XDG_RUNTIME_DIR"/niri*.sock 2>/dev/null || true); do
-            if [[ -S "$nsock" ]] && NIRI_SOCKET="$nsock" niri msg -j version >/dev/null 2>&1; then
-                export NIRI_SOCKET="$nsock"
-                break
-            fi
-        done
-    fi
-}
+from __future__ import annotations
 
-# Focuses a Niri window and waits until it really holds keyboard focus (no layer-shell
-# surface such as the DMS popout still grabbing the keyboard). Returns 1 if focus could
-# not be verified, so callers never inject synthetic keys into some other window.
-wait_niri_window_focus() {
-    local win_id="${1:-}"
-    [[ -n "$win_id" ]] || return 1
-    local i focused_id blocking_layers
-    for i in {1..30}; do
-        blocking_layers="$(
-            niri msg -j layers 2>/dev/null | jq -r '
-                [ .[] | select(
-                    ((.keyboard_interactivity // "None" | tostring | ascii_downcase) == "exclusive")
-                    or (
-                        ((.namespace // "") | startswith("dms:"))
-                        and ((.keyboard_interactivity // "None" | tostring | ascii_downcase) != "none")
-                    )
-                ) ] | length
-            ' 2>/dev/null || echo "0"
-        )"
-        niri msg action focus-window --id "$win_id" >/dev/null 2>&1 || true
-        focused_id="$(niri msg -j focused-window 2>/dev/null | jq -r '.id // empty' 2>/dev/null || true)"
-        if [[ "$focused_id" == "$win_id" && "${blocking_layers:-0}" == "0" ]]; then
-            sleep 0.08
-            return 0
-        fi
-        sleep 0.025
-    done
-    return 1
-}
-
-focus_herdr_pane_rpc() {
-    local target_machine="${1:-local}"
-    local pane_id="${2:-}"
-    [[ -n "$pane_id" ]] || return 1
-    if [[ -z "$target_machine" || "$target_machine" == "local" ]]; then
-        python3 - "$pane_id" <<'PY' >/dev/null 2>&1
-import json, os, socket, sys
-pane_id = sys.argv[1]
-sock_path = os.path.expanduser("~/.config/herdr/herdr.sock")
-if not os.path.exists(sock_path):
-    raise SystemExit(1)
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(1.0)
-s.connect(sock_path)
-s.sendall((json.dumps({"id": "1", "method": "pane.focus", "params": {"pane_id": pane_id}}) + "\n").encode())
-resp = s.recv(4096).decode("utf-8", "replace")
-s.close()
-if '"error"' in resp:
-    raise SystemExit(1)
-PY
-        return $?
-    fi
-    return 1
-}
-
-current_herdr_tui_endpoint() {
-    python3 - <<'PY' 2>/dev/null || true
-import json, os
-base = os.path.expanduser("~/.local/state/herdr/client")
-sel_path = os.path.join(base, "endpoint-selection.json")
-ep_path = os.path.join(base, "endpoints.json")
-if not os.path.isfile(sel_path):
-    raise SystemExit(0)
-with open(sel_path, "r", encoding="utf-8") as fh:
-    sel = json.load(fh)
-prof_id = sel.get("selected_profile")
-if not prof_id:
-    print("local")
-    raise SystemExit(0)
-if os.path.isfile(ep_path):
-    with open(ep_path, "r", encoding="utf-8") as fh:
-        ep = json.load(fh)
-    for item in ep.get("ssh") or []:
-        if isinstance(item, dict) and item.get("id") == prof_id:
-            print(str(item.get("label") or "").strip())
-            raise SystemExit(0)
-PY
-}
-
-# Switches the active endpoint of the herdr TUI client by driving its Navigator (goto)
-# with a Wayland virtual keyboard. herdr 0.9.5 exposes no API or CLI to select the
-# client endpoint, so this is a best-effort UI automation with hard safety gates:
-#   * every key phase is sent only while Niri reports the herdr window focused and no
-#     layer-shell surface holds the keyboard;
-#   * the "Navigator opened" check adapts to the client's background output rate
-#     (a working agent alone writes hundreds of bytes per 300 ms);
-#   * on any failed gate it stops without pressing Enter or Escape.
-# Exit codes: 0 = switch confirmed via endpoint-selection.json, 2 = keys sent but
-# selection not confirmed, 1 = aborted before typing.
-switch_via_virtual_keyboard() {
-    local target_endpoint="${1:-}"
-    local client_pids="${2:-}"
-    local win_id="${3:-}"
-    [[ -n "$target_endpoint" && -n "$win_id" ]] || return 1
-
-    python3 - "$target_endpoint" "$client_pids" "$win_id" <<'PY' >/dev/null 2>>"$FOCUS_LOG"
-import ctypes
+import concurrent.futures
 import json
 import os
 import re
-import socket
-import struct
+import shutil
 import subprocess
 import sys
-import tempfile
 import time
-
-target_endpoint = (sys.argv[1] or "").strip().lower()
-client_pids_arg = (sys.argv[2] or "").strip()
-win_id = (sys.argv[3] or "").strip()
-query_text = re.sub(r"[^a-z0-9]+", " ", target_endpoint).strip()
-if not query_text or not win_id or not os.environ.get("WAYLAND_DISPLAY"):
-    raise SystemExit(1)
+from typing import Any
 
 
-def keyboard_target_ok():
-    """True only if Niri reports the herdr window focused and no layer surface grabs the keyboard."""
-    try:
-        fw = json.loads(
-            subprocess.check_output(["niri", "msg", "-j", "focused-window"], text=True, timeout=1.0) or "null"
-        )
-        if not isinstance(fw, dict) or str(fw.get("id")) != win_id:
-            return False
-        layers = json.loads(
-            subprocess.check_output(["niri", "msg", "-j", "layers"], text=True, timeout=1.0) or "[]"
-        )
-        for layer in layers or []:
-            ki = str(layer.get("keyboard_interactivity") or "None").lower()
-            ns = str(layer.get("namespace") or "")
-            if ki == "exclusive" or (ns.startswith("dms:") and ki != "none"):
-                return False
-        return True
-    except Exception:
-        return False
+ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
 
-def selected_endpoint_label():
-    base = os.path.expanduser("~/.local/state/herdr/client")
-    try:
-        with open(os.path.join(base, "endpoint-selection.json"), "r", encoding="utf-8") as fh:
-            prof_id = (json.load(fh) or {}).get("selected_profile")
-        if not prof_id:
-            return "local"
-        with open(os.path.join(base, "endpoints.json"), "r", encoding="utf-8") as fh:
-            for item in (json.load(fh) or {}).get("ssh") or []:
-                if isinstance(item, dict) and item.get("id") == prof_id:
-                    return str(item.get("label") or "").strip().lower()
-    except Exception:
-        pass
-    return ""
-
-
-if not keyboard_target_ok():
-    raise SystemExit(1)
-
-client_pids = [p for p in client_pids_arg.split() if p.isdigit()]
-if not client_pids:
-    try:
-        out = subprocess.check_output(["pgrep", "-x", "herdr"], text=True)
-        for p in out.splitlines():
-            p = p.strip()
-            if not p.isdigit():
-                continue
-            try:
-                with open(f"/proc/{p}/cmdline", "rb") as fh:
-                    cmd = fh.read().decode("utf-8", "replace").replace("\x00", " ")
-                if "herdr server" not in cmd and "remote-client-bridge" not in cmd:
-                    client_pids.append(p)
-            except Exception:
-                pass
-    except Exception:
-        pass
-
-
-def total_client_wchar():
-    total = 0
-    for pid in client_pids:
-        try:
-            with open(f"/proc/{pid}/io", "r", encoding="utf-8") as fh:
-                for line in fh:
-                    if line.startswith("wchar:"):
-                        total += int(line.split()[1])
-                        break
-        except Exception:
-            pass
-    return total
-
-
-def load_goto_bindings():
-    prefix_chord = "ctrl+space"
-    goto_chords = ["prefix+g", "alt+g"]
-    cfg_path = os.path.expanduser("~/.config/herdr/config.toml")
-    if os.path.isfile(cfg_path):
-        try:
-            with open(cfg_path, "r", encoding="utf-8") as fh:
-                content = fh.read()
-            m_pref = re.search(r'(?m)^\s*prefix\s*=\s*"([^"]+)"', content)
-            if m_pref:
-                prefix_chord = m_pref.group(1).strip().lower()
-            m_goto = re.search(r"(?m)^\s*goto\s*=\s*\[([^\]]+)\]", content)
-            if m_goto:
-                parsed = [
-                    s.strip().strip('"').strip("'").lower()
-                    for s in m_goto.group(1).split(",")
-                    if s.strip().strip('"').strip("'")
-                ]
-                if parsed:
-                    goto_chords = parsed
-        except Exception:
-            pass
-    return prefix_chord, goto_chords
-
-
-class XkbRuleNames(ctypes.Structure):
-    _fields_ = [
-        ("rules", ctypes.c_char_p),
-        ("model", ctypes.c_char_p),
-        ("layout", ctypes.c_char_p),
-        ("variant", ctypes.c_char_p),
-        ("options", ctypes.c_char_p),
+def ensure_runtime_env() -> None:
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    extra = [
+        os.path.join(home, ".local", "bin"),
+        os.path.join(home, ".bin"),
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
     ]
-
-
-libxkb = ctypes.CDLL("libxkbcommon.so.0")
-libxkb.xkb_context_new.argtypes = [ctypes.c_int]
-libxkb.xkb_context_new.restype = ctypes.c_void_p
-libxkb.xkb_keymap_new_from_names.argtypes = [
-    ctypes.c_void_p,
-    ctypes.POINTER(XkbRuleNames),
-    ctypes.c_int,
-]
-libxkb.xkb_keymap_new_from_names.restype = ctypes.c_void_p
-libxkb.xkb_keymap_get_as_string.argtypes = [ctypes.c_void_p, ctypes.c_int]
-libxkb.xkb_keymap_get_as_string.restype = ctypes.c_char_p
-
-ctx = libxkb.xkb_context_new(0)
-names = XkbRuleNames(b"evdev", b"pc105", b"us", b"", b"")
-kmap = libxkb.xkb_keymap_new_from_names(ctx, ctypes.byref(names), 0)
-keymap_bytes = libxkb.xkb_keymap_get_as_string(kmap, 1) + b"\x00"
-
-sock_path = os.path.join(
-    os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"),
-    os.environ.get("WAYLAND_DISPLAY", "wayland-1"),
-)
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(2.0)
-s.connect(sock_path)
-
-
-def pack_msg(obj_id, opcode, payload=b""):
-    size = 8 + len(payload)
-    return struct.pack("<II", obj_id, (size << 16) | opcode) + payload
-
-
-def pack_str(st):
-    b = st.encode("utf-8") + b"\x00"
-    pad = (4 - (len(b) % 4)) % 4
-    return struct.pack("<I", len(b)) + b + (b"\x00" * pad)
-
-
-s.sendall(pack_msg(1, 1, struct.pack("<I", 2)) + pack_msg(1, 0, struct.pack("<I", 3)))
-buf = b""
-while True:
-    chunk = s.recv(4096)
-    if not chunk:
-        break
-    buf += chunk
-    if len(buf) >= 8 and b"zwp_virtual_keyboard_manager_v1" in buf:
-        break
-
-vk_mgr_name = None
-seat_name = None
-off = 0
-while off + 8 <= len(buf):
-    oid, sz_op = struct.unpack("<II", buf[off : off + 8])
-    sz = sz_op >> 16
-    op = sz_op & 0xFFFF
-    body = buf[off + 8 : off + sz]
-    off += sz
-    if oid == 2 and op == 0:
-        name, slen = struct.unpack("<II", body[:8])
-        iface = body[8 : 8 + slen - 1].decode("utf-8", "replace")
-        if iface == "zwp_virtual_keyboard_manager_v1":
-            vk_mgr_name = name
-        elif iface == "wl_seat":
-            seat_name = name
-
-if not vk_mgr_name or not seat_name:
-    raise SystemExit(0)
-
-s.sendall(
-    pack_msg(2, 0, struct.pack("<I", seat_name) + pack_str("wl_seat") + struct.pack("<II", 1, 4))
-    + pack_msg(
-        2,
-        0,
-        struct.pack("<I", vk_mgr_name)
-        + pack_str("zwp_virtual_keyboard_manager_v1")
-        + struct.pack("<II", 1, 5),
-    )
-    + pack_msg(5, 0, struct.pack("<II", 4, 6))
-)
-
-with tempfile.TemporaryFile() as tf:
-    tf.write(keymap_bytes)
-    tf.flush()
-    msg = pack_msg(6, 0, struct.pack("<II", 1, len(keymap_bytes)))
-    s.sendmsg([msg], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("<i", tf.fileno()))])
-
-s.sendall(pack_msg(1, 0, struct.pack("<I", 7)))
-time.sleep(0.06)
-
-t0 = int(time.monotonic() * 1000) & 0xFFFFFFFF
-
-
-def send_key(kc, state):
-    global t0
-    t0 = (t0 + 4) & 0xFFFFFFFF
-    s.sendall(pack_msg(6, 1, struct.pack("<III", t0, kc, state)))
-
-
-def send_mods(depressed, latched=0, locked=0, group=0):
-    s.sendall(pack_msg(6, 2, struct.pack("<IIII", depressed, latched, locked, group)))
-
-
-def tap(kc, delay=0.004):
-    send_key(kc, 1)
-    time.sleep(delay)
-    send_key(kc, 0)
-    time.sleep(delay)
-
-
-KEY_ENTER = 28
-KEY_LEFTCTRL = 29
-KEY_LEFTALT = 56
-KEY_SPACE = 57
-KEY_G = 34
-KEY_SLASH = 53
-KEY_UP = 103
-MOD_CTRL = 4
-MOD_ALT = 8
-
-CHAR_MAP = {
-    "a": 30, "b": 48, "c": 46, "d": 32, "e": 18, "f": 33, "g": 34, "h": 35,
-    "i": 23, "j": 36, "k": 37, "l": 38, "m": 50, "n": 49, "o": 24, "p": 25,
-    "q": 16, "r": 19, "s": 31, "t": 20, "u": 22, "v": 47, "w": 17, "x": 45,
-    "y": 21, "z": 44, "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7,
-    "7": 8, "8": 9, "9": 10, "0": 11, "-": 12, " ": 57,
-}
-
-
-def wait_wchar_delta(w_before, min_delta, timeout_s=0.30):
-    if not client_pids:
-        # Without a client PID there is no evidence the overlay opened: fail safe.
-        return False
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if (total_client_wchar() - w_before) >= min_delta:
-            return True
-        time.sleep(0.015)
-    return (total_client_wchar() - w_before) >= min_delta
-
-
-def send_chord(chord):
-    parts = [p.strip() for p in chord.split("+") if p.strip()]
-    if not parts:
-        return
-    key_name = parts[-1]
-    mods = parts[:-1]
-    kc = KEY_SPACE if key_name == "space" else CHAR_MAP.get(key_name)
-    if kc is None:
-        return
-    mod_mask = 0
-    mod_keys = []
-    if "ctrl" in mods or "control" in mods:
-        mod_mask |= MOD_CTRL
-        mod_keys.append(KEY_LEFTCTRL)
-    if "alt" in mods:
-        mod_mask |= MOD_ALT
-        mod_keys.append(KEY_LEFTALT)
-    for mk in mod_keys:
-        send_key(mk, 1)
-    if mod_mask:
-        send_mods(mod_mask)
-    time.sleep(0.01)
-    send_key(kc, 1)
-    time.sleep(0.01)
-    send_key(kc, 0)
-    time.sleep(0.01)
-    for mk in reversed(mod_keys):
-        send_key(mk, 0)
-    if mod_mask:
-        send_mods(0)
-
-
-prefix_chord, goto_chords = load_goto_bindings()
-direct_chords = [c for c in goto_chords if not c.startswith("prefix+")]
-prefix_suffixes = [c.split("+", 1)[1] for c in goto_chords if c.startswith("prefix+") and "+" in c]
-
-# Background output of the client (a working agent's spinner alone is ~400 B / 300 ms).
-# The Navigator overlay must produce a redraw clearly above that noise floor.
-OPEN_WINDOW_S = 0.30
-noise_before = 0
-if client_pids:
-    _w0 = total_client_wchar()
-    time.sleep(OPEN_WINDOW_S)
-    noise_before = total_client_wchar() - _w0
-open_threshold = max(400, int(noise_before * 2.5) + 400)
-
-
-def abort(code=1):
-    s.close()
-    raise SystemExit(code)
-
-
-# Send ONE chord only (see the kitty path): a second chord could close an overlay the
-# output heuristic missed and type into the agent's pane.
-opened_navigator = False
-if not keyboard_target_ok():
-    abort()
-w_before = total_client_wchar()
-if direct_chords:
-    send_chord(direct_chords[0])
-elif prefix_suffixes:
-    send_chord(prefix_chord)
-    time.sleep(0.03)
-    send_chord(prefix_suffixes[0])
-else:
-    abort()
-opened_navigator = wait_wchar_delta(w_before, open_threshold, OPEN_WINDOW_S)
-
-# Never press Escape on failure: if the overlay did not open, ESC would reach the agent's PTY.
-if not opened_navigator:
-    abort()
-
-time.sleep(0.015)
-
-# 2. Focus the Navigator search field ('/'), then type the endpoint query.
-if not keyboard_target_ok():
-    abort(2)
-tap(KEY_SLASH, 0.008)
-time.sleep(0.03)
-
-for ch in query_text:
-    kc = CHAR_MAP.get(ch)
-    if kc is not None:
-        tap(kc, 0.004)
-
-# 3. Clamp the selection to the first row (the endpoint row) and confirm.
-time.sleep(0.015)
-for _ in range(4):
-    tap(KEY_UP, 0.003)
-
-time.sleep(0.015)
-if not keyboard_target_ok():
-    abort(2)
-tap(KEY_ENTER, 0.008)
-time.sleep(0.04)
-s.close()
-
-# 4. Confirm the switch through the client's persisted endpoint selection.
-deadline = time.monotonic() + 2.5
-while time.monotonic() < deadline:
-    if selected_endpoint_label() == target_endpoint:
-        raise SystemExit(0)
-    time.sleep(0.05)
-raise SystemExit(2)
-PY
-}
-
-# Preferred path: kitty remote control. Keys go only to the kitty window that runs the
-# herdr client (never to whatever app has compositor focus), and each step is checked on
-# that window's screen (`kitten @ get-text`) before the next one:
-#   1. the Go to overlay is open (its frame title and its key-hint line appeared);
-#   2. the search field shows the typed machine label;
-#   3. the highlighted row is that machine's header row, and only then Enter.
-# If a check fails after the overlay opened, it is closed with Escape, re-checking before
-# each Escape that the overlay is still there, so no Escape ever reaches an agent.
-# Needs `allow_remote_control` and `listen_on` in kitty.conf; the socket is discovered
-# from the herdr client's environment (KITTY_LISTEN_ON / KITTY_WINDOW_ID).
-# Exit codes: 0 = confirmed, 2 = sent but not confirmed, 1 = aborted, 3 = unavailable.
-switch_via_kitty() {
-    local target_endpoint="${1:-}"
-    local client_pids="${2:-}"
-    local win_id="${3:-}"
-    [[ -n "$target_endpoint" ]] || return 1
-    command -v kitten >/dev/null 2>&1 || return 3
-
-    python3 - "$target_endpoint" "$client_pids" "$win_id" <<'PY' >/dev/null 2>>"$FOCUS_LOG"
-import json
-import os
-import re
-import subprocess
-import sys
-import time
-
-NAV_TITLE = "─ Go to ─"
-# Shown in the search field while it is empty, i.e. right after the overlay opens
-# (the bottom key-hint line differs between browse and search mode, so not used here).
-NAV_PLACEHOLDER = "search agents and terminals"
-
-target_endpoint = (sys.argv[1] or "").strip().lower()
-client_pids = [p for p in (sys.argv[2] or "").split() if p.isdigit()]
-win_id = (sys.argv[3] or "").strip()
-query_text = re.sub(r"[^a-z0-9]+", " ", target_endpoint).strip()
-
-
-def log(msg):
-    sys.stderr.write(f"  kitty: {msg}\n")
-    sys.stderr.flush()
-
-
-def finish(code, msg):
-    log(f"{msg} (exit {code})")
-    raise SystemExit(code)
-
-
-if not query_text:
-    finish(1, "empty target")
-
-win_pid = ""
-if win_id:
-    try:
-        for w in json.loads(subprocess.check_output(["niri", "msg", "-j", "windows"], text=True, timeout=1.0)):
-            if str(w.get("id")) == win_id:
-                win_pid = str(w.get("pid") or "")
-                break
-    except Exception:
-        pass
-
-
-def proc_env(pid):
-    try:
-        with open(f"/proc/{pid}/environ", "rb") as fh:
-            items = fh.read().split(b"\0")
-        return dict(i.decode("utf-8", "replace").split("=", 1) for i in items if b"=" in i)
-    except Exception:
-        return {}
-
-
-listen_on = kitty_window = ""
-for pid in client_pids:
-    env = proc_env(pid)
-    if not env.get("KITTY_LISTEN_ON") or not env.get("KITTY_WINDOW_ID"):
-        continue
-    if win_pid and env.get("KITTY_PID") and env["KITTY_PID"] != win_pid:
-        continue
-    listen_on, kitty_window = env["KITTY_LISTEN_ON"], env["KITTY_WINDOW_ID"]
-    break
-if not listen_on:
-    finish(3, "no herdr client with KITTY_LISTEN_ON (kitty listen_on not configured or old window)")
-log(f"socket {listen_on} window {kitty_window}")
-
-base = ["kitten", "@", "--to", listen_on]
-match = ["--match", f"id:{kitty_window}"]
-
-
-def kit(*args, timeout=1.5):
-    return subprocess.run(base + list(args), capture_output=True, text=True, timeout=timeout, check=False)
-
-
-def screen(ansi=False):
-    res = kit("get-text", *match, *(["--ansi"] if ansi else []))
-    return res.stdout.splitlines() if res.returncode == 0 else None
-
-
-def nav_marks(lines):
-    return sum(1 for l in lines if NAV_TITLE in l) + sum(1 for l in lines if NAV_PLACEHOLDER in l)
-
-
-def overlay_visible(lines):
-    """The overlay frame title is on screen beyond what was there before (any mode)."""
-    return sum(1 for l in lines if NAV_TITLE in l) > base_title
-
-
-def wait_for(pred, timeout_s, ansi=False):
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        cur = screen(ansi)
-        if cur is not None and pred(cur):
-            return cur
-        time.sleep(0.04)
-    return None
-
-
-def close_overlay():
-    for _ in range(3):
-        cur = screen()
-        if cur is None or not overlay_visible(cur):
-            return
-        kit("send-key", *match, "escape")
-        time.sleep(0.3)
-
-
-before = screen()
-if before is None:
-    finish(3, "kitten get-text failed")
-# Agent output may already contain the overlay's words; only count what appears new.
-base_marks = nav_marks(before)
-base_title = sum(1 for l in before if NAV_TITLE in l)
-
-
-def load_goto_chords():
-    prefix, chords = "ctrl+space", ["prefix+g", "alt+g"]
-    try:
-        with open(os.path.expanduser("~/.config/herdr/config.toml"), "r", encoding="utf-8") as fh:
-            content = fh.read()
-        m = re.search(r'(?m)^\s*prefix\s*=\s*"([^"]+)"', content)
-        if m:
-            prefix = m.group(1).strip().lower()
-        m = re.search(r"(?m)^\s*goto\s*=\s*\[([^\]]+)\]", content)
-        if m:
-            parsed = [x.strip().strip('"').strip("'").lower() for x in m.group(1).split(",") if x.strip()]
-            chords = parsed or chords
-    except Exception:
-        pass
-    seqs = [[c] for c in chords if not c.startswith("prefix+")]
-    seqs += [[prefix, c.split("+", 1)[1]] for c in chords if c.startswith("prefix+")]
-    return seqs
-
-
-# 1. Open the Go to overlay with ONE chord only. Never try a second chord: if the first
-#    one opened the overlay but the check missed it, a second chord (e.g. prefix, then
-#    "g") would close it and type into the agent's pane.
-seq = load_goto_chords()[0]
-kit("send-key", *match, *seq)
-opened = wait_for(lambda cur: nav_marks(cur) >= base_marks + 2, 1.2)
-if not opened:
-    cur = screen()
-    if cur is not None and overlay_visible(cur):
-        close_overlay()
-        finish(1, f"overlay opened via {'+'.join(seq)} but not in its expected state; closed it")
-    finish(1, f"overlay did not open via {'+'.join(seq)}; nothing else sent")
-log(f"overlay open via {'+'.join(seq)}")
-
-# 2. Search for the machine label and require it in the search field.
-search_re = re.compile(r"│\s*/\s*" + re.escape(query_text) + r"\s")
-base_search = sum(1 for l in before if search_re.search(l.lower() + " "))
-kit("send-text", *match, "/" + query_text)
-if not wait_for(lambda cur: sum(1 for l in cur if search_re.search(l.lower() + " ")) > base_search, 0.8):
-    close_overlay()
-    finish(1, "search text not shown; overlay closed")
-
-# 3. Move to the top (machine header rows come first) and verify the highlighted row.
-kit("send-key", *match, "up", "up", "up", "up")
-time.sleep(0.12)
-
-
-def sgr_cells(raw):
-    """Plain characters of an ANSI line with the background RGB active for each one."""
-    cells, bg, i = [], None, 0
-    while i < len(raw):
-        if raw.startswith("\x1b[", i):
-            j = i + 2
-            while j < len(raw) and not ("@" <= raw[j] <= "~"):
-                j += 1
-            if j < len(raw) and raw[j] == "m":
-                params = raw[i + 2:j].split(";") if raw[i + 2:j] else ["0"]
-                k = 0
-                while k < len(params):
-                    p = params[k]
-                    if p in ("", "0", "49"):
-                        bg = None
-                    elif p.startswith("48:2:"):
-                        bg = tuple(x for x in p.split(":")[2:] if x != "")[-3:]
-                    elif p == "48" and k + 4 < len(params) and params[k + 1] == "2":
-                        bg = tuple(params[k + 2:k + 5])
-                        k += 4
-                    elif p.startswith("48") or (p.isdigit() and (40 <= int(p) <= 47 or 100 <= int(p) <= 107)):
-                        bg = ("other",)
-                    elif p in ("38", "58") and k + 1 < len(params) and params[k + 1] == "2":
-                        k += 4
-                    elif p in ("38", "58") and k + 1 < len(params) and params[k + 1] == "5":
-                        k += 2
-                    k += 1
-            i = j + 1
-            continue
-        cells.append((raw[i], bg))
-        i += 1
-    return cells
-
-
-def highlighted_row(lines):
-    """Text of the overlay row painted with the frame's accent color as background.
-
-    Only rows inside the Go to frame (below its title, between its left and right
-    borders) are considered: herdr paints the active tab and the sidebar selection with
-    the same accent, outside the overlay."""
-    top = accent = None
-    for idx, l in enumerate(lines):
-        m = re.search(r"\x1b\[([0-9;:]*)m┌─ Go to", l)
-        if m and not (idx < len(before) and "┌─ Go to" in before[idx]):
-            c = re.search(r"38[:;]2[:;](\d+)[:;](\d+)[:;](\d+)", m.group(1))
-            if c:
-                top, accent = idx, c.groups()
-            break
-    if top is None:
-        return None
-    title = "".join(ch for ch, _ in sgr_cells(lines[top]))
-    left = title.find("┌─ Go to")
-    right = title.find("┐", left)
-    right = right if right > left else len(title)
-    for l in lines[top + 1:]:
-        cells = sgr_cells(l)
-        plain = "".join(ch for ch, _ in cells)
-        if len(plain) > left and plain[left] == "└":
-            break
-        text = "".join(ch for ch, bg in cells[left + 1:right] if bg == accent).strip()
-        if text:
-            # Machine rows end with a connection-state glyph after wide padding.
-            return re.split(r"\s{2,}", text)[0].strip()
-    return None
-
-
-row = None
-for _ in range(5):
-    cur = screen(ansi=True)
-    row = highlighted_row(cur or [])
-    if row:
-        break
-    time.sleep(0.06)
-log(f"highlighted row: {row!r}")
-if not row or row.lower() != target_endpoint:
-    close_overlay()
-    finish(1, f"highlighted row is not '{target_endpoint}'; overlay closed")
-
-kit("send-key", *match, "enter")
-
-
-def selected_endpoint_label():
-    base_dir = os.path.expanduser("~/.local/state/herdr/client")
-    try:
-        with open(os.path.join(base_dir, "endpoint-selection.json"), "r", encoding="utf-8") as fh:
-            prof_id = (json.load(fh) or {}).get("selected_profile")
-        if not prof_id:
-            return "local"
-        with open(os.path.join(base_dir, "endpoints.json"), "r", encoding="utf-8") as fh:
-            for item in (json.load(fh) or {}).get("ssh") or []:
-                if isinstance(item, dict) and item.get("id") == prof_id:
-                    return str(item.get("label") or "").strip().lower()
-    except Exception:
-        pass
-    return ""
-
-
-deadline = time.monotonic() + 2.5
-while time.monotonic() < deadline:
-    if selected_endpoint_label() == target_endpoint:
-        finish(0, "endpoint selection confirmed")
-    time.sleep(0.05)
-finish(2, f"Enter sent but selection is still '{selected_endpoint_label()}'")
-PY
-}
-
-# Mode (DUX_HERDR_ENDPOINT_SWITCH): kitty (default) = kitty remote control only;
-# auto = kitty if available, else the Wayland virtual keyboard (opt-in);
-# keyboard = virtual keyboard only; off = never send keys.
-switch_herdr_tui_endpoint() {
-    local mode="${DUX_HERDR_ENDPOINT_SWITCH:-kitty}" rc
-    flog "switch to '$1' mode=$mode"
-    case "$mode" in
-        off) flog "switch disabled"; return 1 ;;
-        keyboard)
-            switch_via_virtual_keyboard "$@"; rc=$?
-            flog "virtual keyboard exit $rc"; return "$rc" ;;
-    esac
-    switch_via_kitty "$@"
-    rc=$?
-    flog "kitty exit $rc"
-    if [[ "$rc" == "3" ]]; then
-        [[ "$mode" == "kitty" ]] && return 1
-        switch_via_virtual_keyboard "$@"
-        rc=$?
-        flog "virtual keyboard exit $rc"
-    fi
-    return "$rc"
-}
-
-endpoint_matches_win_host() {
-    local ep="${1,,}"
-    local wh="${2,,}"
-    local lh="${3,,}"
-    [[ -n "$wh" ]] || return 1
-    if [[ "$ep" == "local" ]]; then
-        [[ "$wh" == "$lh" || "$wh" == "local" ]]
-        return $?
-    fi
-    [[ "$wh" == "$lh" || "$wh" == "local" ]] && return 1
-    [[ "$wh" == "$ep" || "$wh" == *"$ep"* || "$ep" == *"$wh"* ]] && return 0
-    if [[ "${#ep}" -ge 3 ]]; then
-        local ep_prefix="${ep:0:3}"
-        [[ "$wh" == *"-${ep_prefix}"* || "$wh" == "${ep_prefix}-"* ]] && return 0
-    fi
-    return 1
-}
-
-focus_niri_herdr_window() {
-    local target_machine="${1:-local}"
-    local target_ws_label="${2:-}"
-    local allow_switch="${3:-0}"
-    command -v niri >/dev/null 2>&1 || return 0
-    command -v jq >/dev/null 2>&1 || return 0
-
-    local windows_json
-    windows_json="$(niri msg -j windows 2>/dev/null)" || return 0
-    [[ -n "$windows_json" ]] || return 0
-
-    local local_host
-    local_host="$(hostname 2>/dev/null || echo "local")"
-    local desired_endpoint="${target_machine:-local}"
-    local target_host="$desired_endpoint"
-    if [[ "$desired_endpoint" == "local" ]]; then
-        target_host="$local_host"
-    fi
-
-    # Collect ancestor PIDs of active herdr TUI client processes (excluding server and remote bridges)
-    local herdr_pids client_pids="" p cmd cur ancestor_pids=","
-    herdr_pids="$(pgrep -x herdr 2>/dev/null || true)"
-    for p in $herdr_pids; do
-        cmd="$(ps -o args= -p "$p" 2>/dev/null || true)"
-        if [[ "$cmd" != *"herdr server"* && "$cmd" != *"remote-client-bridge"* ]]; then
-            client_pids="$client_pids $p"
-        fi
-    done
-    [[ -z "${client_pids// /}" ]] && client_pids="$herdr_pids"
-
-    for p in $client_pids; do
-        cur="$p"
-        while [[ -n "$cur" && "$cur" != "1" && "$cur" != "0" ]]; do
-            if [[ "$ancestor_pids" != *",$cur,"* ]]; then
-                ancestor_pids="${ancestor_pids}${cur},"
-            fi
-            cur="$(ps -o ppid= -p "$cur" 2>/dev/null | tr -d ' ')"
-        done
-    done
-
-    local win_info win_id="" win_title=""
-    win_info="$(
-        jq -r --arg anc "$ancestor_pids" --arg thost "$target_host" '
-            def is_anc: (.pid != null) and ((.pid | tostring) as $p | ($anc | contains("," + $p + ",")));
-            def title_lc: (.title // "" | ascii_downcase);
-            def app_lc: (.app_id // "" | ascii_downcase);
-            def matches_host: title_lc | startswith(($thost | ascii_downcase) + ": ");
-            def looks_like_herdr: (title_lc | contains("herdr")) or (app_lc | contains("herdr")) or (title_lc | test("^[a-z0-9._-]+: "));
-
-            (
-                [ .[] | select(is_anc and matches_host) ]
-                + [ .[] | select(is_anc and looks_like_herdr) ]
-                + [ .[] | select(is_anc) ]
-                + [ .[] | select(matches_host) ]
-                + [ .[] | select(looks_like_herdr) ]
-            )
-            | first
-            | if . then "\(.id)\t\(.title // "")" else empty end
-        ' <<<"$windows_json" 2>/dev/null
-    )"
-
-    if [[ -n "$win_info" ]]; then
-        IFS=$'\t' read -r win_id win_title <<<"$win_info"
-    fi
-
-    if [[ -n "$win_id" ]]; then
-        local focused_ok=0
-        wait_niri_window_focus "$win_id" && focused_ok=1
-        if [[ "$allow_switch" == "1" ]]; then
-            local win_host="" needs_switch=0
-            if [[ "$win_title" == *": "* ]]; then
-                win_host="${win_title%%: *}"
-            fi
-            if [[ -n "$win_host" ]]; then
-                endpoint_matches_win_host "$desired_endpoint" "$win_host" "$local_host" || needs_switch=1
-            else
-                local active_endpoint
-                active_endpoint="$(current_herdr_tui_endpoint)"
-                if [[ -n "$active_endpoint" && "${active_endpoint,,}" != "${desired_endpoint,,}" ]]; then
-                    needs_switch=1
-                fi
-            fi
-
-            flog "window $win_id '$win_title' focused_ok=$focused_ok win_host='$win_host' selected='$(current_herdr_tui_endpoint)' target='$desired_endpoint' needs_switch=$needs_switch"
-            if [[ "$needs_switch" == "1" ]]; then
-                # The kitty path targets the window directly and the virtual-keyboard path
-                # re-verifies keyboard focus itself, so both are safe to call from here.
-                local switch_rc
-                switch_herdr_tui_endpoint "$desired_endpoint" "$client_pids" "$win_id"
-                switch_rc=$?
-                case "$switch_rc" in
-                    0) HERDR_SWITCHED_ENDPOINT=1; HERDR_SWITCH_CONFIRMED=1 ;;
-                    2) HERDR_SWITCHED_ENDPOINT=1 ;;
-                    *) HERDR_SWITCH_FAILED=1 ;;
-                esac
-            fi
-
-            if [[ "$HERDR_SWITCHED_ENDPOINT" == "1" && "$HERDR_SWITCH_CONFIRMED" != "1" ]]; then
-                local poll_i cur_title cur_host
-                for poll_i in {1..15}; do
-                    cur_title="$(
-                        niri msg -j windows 2>/dev/null \
-                            | jq -r --arg wid "$win_id" '.[] | select((.id | tostring) == $wid) | (.title // "")' 2>/dev/null \
-                            | head -n1
-                    )"
-                    cur_host=""
-                    if [[ "$cur_title" == *": "* ]]; then
-                        cur_host="${cur_title%%: *}"
-                    fi
-                    if [[ -n "$cur_host" ]] && endpoint_matches_win_host "$desired_endpoint" "$cur_host" "$local_host"; then
+    cur = os.environ.get("PATH", "")
+    parts = [p for p in cur.split(":") if p]
+    for p in reversed(extra):
+        if p not in parts:
+            parts.insert(0, p)
+    os.environ["PATH"] = ":".join(parts)
+
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    os.environ["XDG_RUNTIME_DIR"] = xdg_runtime
+
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        try:
+            for entry in sorted(os.listdir(xdg_runtime)):
+                if entry.startswith("wayland-") and not entry.endswith(".lock"):
+                    full = os.path.join(xdg_runtime, entry)
+                    if os.path.exists(full):
+                        os.environ["WAYLAND_DISPLAY"] = entry
                         break
-                    fi
-                    sleep 0.04
-                done
-            fi
-        fi
-    fi
-}
+        except Exception:
+            pass
 
-focus_niri_hc_window() {
-    command -v niri >/dev/null 2>&1 || return 0
-    command -v jq >/dev/null 2>&1 || return 0
-
-    local windows_json win_id
-    windows_json="$(niri msg -j windows 2>/dev/null)" || return 0
-    [[ -n "$windows_json" ]] || return 0
-
-    win_id="$(
-        jq -r '
-            .[]
-            | select(
-                ((.app_id // "" | ascii_downcase) == "herdr-app")
-                or ((.title // "" | ascii_downcase) == "herdr")
-                or ((.app_id // "" | ascii_downcase) | contains("herdr-app"))
+    niri_sock = os.environ.get("NIRI_SOCKET", "")
+    if not niri_sock or not os.path.exists(niri_sock):
+        try:
+            socks = sorted(
+                (
+                    os.path.join(xdg_runtime, f)
+                    for f in os.listdir(xdg_runtime)
+                    if f.startswith("niri") and f.endswith(".sock")
+                ),
+                key=lambda p: os.path.getmtime(p),
+                reverse=True,
             )
-            | .id
-        ' <<<"$windows_json" 2>/dev/null | head -n1
-    )"
-    if [[ -n "$win_id" ]]; then
-        wait_niri_window_focus "$win_id"
-    fi
-}
+            for cand in socks:
+                probe_env = dict(os.environ, NIRI_SOCKET=cand)
+                r = subprocess.run(
+                    ["niri", "msg", "-j", "version"],
+                    capture_output=True,
+                    timeout=0.6,
+                    env=probe_env,
+                    check=False,
+                )
+                if r.returncode == 0:
+                    os.environ["NIRI_SOCKET"] = cand
+                    break
+        except Exception:
+            pass
 
-ensure_hc_window_open() {
-    command -v herdr-app >/dev/null 2>&1 || return 0
-    if ! herdr-app status >/dev/null 2>&1; then
-        nohup herdr-app >/dev/null 2>&1 &
-        local i
-        for i in {1..15}; do
-            herdr-app status >/dev/null 2>&1 && break
-            sleep 0.1
-        done
-    fi
-}
 
-resolve_notification_and_focus() {
-    local notif_summary="${1:-}"
-    local notif_body="${2:-}"
-
-    local resolved
-    resolved="$(
-        python3 - "$SCRIPT_DIR/collect-fleet" "$notif_summary" "$notif_body" <<'PY' 2>/dev/null || true
-import json
-import subprocess
-import sys
-
-collector = sys.argv[1]
-summary = (sys.argv[2] or "").strip()
-body = (sys.argv[3] or "").strip()
-
-try:
-    res = subprocess.run(
-        [sys.executable, collector, "--include-hc", "1", "--include-remote", "1", "--include-empty-spaces", "1"],
+def run_cmd(cmd: list[str], timeout: float = 4.0) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
         capture_output=True,
         text=True,
-        timeout=6.0,
+        timeout=timeout,
         check=False,
     )
-    fleet = json.loads(res.stdout) if res.stdout.strip() else {}
-except Exception:
-    fleet = {}
 
-machines = fleet.get("machines") or []
-summary_lc = summary.lower()
-agent_hint = summary_lc.split()[0] if summary_lc.split() else ""
-status_hint = ""
-if "attention" in summary_lc or "blocked" in summary_lc:
-    status_hint = "blocked"
-elif "finished" in summary_lc or "done" in summary_lc:
-    status_hint = "done"
 
-parts = [p.strip() for p in body.split("·") if p.strip()]
-machine_hint = ""
-ws_hint = ""
-tab_num = ""
-extra_hint = ""
+def herdr_app_is_open() -> bool:
+    if not shutil.which("herdr-app"):
+        return False
+    try:
+        r = run_cmd(["herdr-app", "status"], timeout=1.2)
+        return r.returncode == 0
+    except Exception:
+        return False
 
-known_machines = {str(m.get("id") or "").lower(): m for m in machines}
-for m in machines:
-    sl = str(m.get("short_label") or "").lower()
-    if sl:
-        known_machines[sl] = m
 
-if len(parts) >= 2 and parts[0].lower() in known_machines:
-    machine_hint = parts[0].lower()
-    parts = parts[1:]
+def ensure_herdr_window_open() -> bool:
+    if not shutil.which("herdr-app"):
+        return False
+    if herdr_app_is_open():
+        return True
+    try:
+        subprocess.Popen(
+            ["herdr-app"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        return False
+    for _ in range(25):
+        time.sleep(0.1)
+        if herdr_app_is_open():
+            return True
+    return False
 
-if parts:
-    ws_hint = parts[0].lower()
-if len(parts) >= 2 and parts[1].isdigit():
-    tab_num = parts[1]
-    if len(parts) >= 3:
-        extra_hint = " · ".join(parts[2:]).lower()
-elif len(parts) >= 2:
-    extra_hint = " · ".join(parts[1:]).lower()
 
-best_agent = None
-best_agent_score = -1
-best_ws = None
-best_ws_score = -1
+def herdr_do(command: str, args_obj: dict[str, Any] | None = None, timeout: float = 3.0) -> tuple[bool, str]:
+    cmd = ["herdr-app", "do", command]
+    if args_obj is not None:
+        cmd.append(json.dumps(args_obj, ensure_ascii=False))
+    try:
+        r = run_cmd(cmd, timeout=timeout)
+        out = (r.stdout or r.stderr or "").strip()
+        if r.returncode != 0:
+            return False, out
+        if out.startswith("{"):
+            try:
+                parsed = json.loads(out)
+                if isinstance(parsed, dict) and parsed.get("error"):
+                    return False, str(parsed["error"])
+            except Exception:
+                pass
+        return True, out
+    except Exception as exc:
+        return False, str(exc)
 
-for m in machines:
-    m_id = str(m.get("id") or "local")
-    m_short = str(m.get("short_label") or "").lower()
-    m_backend = str(m.get("backend") or "herdr")
-    m_bonus = 4 if m.get("isLocal") else 0
-    if machine_hint and (m_id.lower() == machine_hint or m_short == machine_hint):
-        m_bonus += 40
 
-    for ws in m.get("workspaces") or []:
-        ws_id = str(ws.get("workspace_id") or "")
-        ws_label = str(ws.get("label") or "").strip().lower()
-        ws_score = m_bonus
-        if ws_hint:
-            if ws_label == ws_hint or ws_id.lower() == ws_hint:
-                ws_score += 60
-            elif ws_hint in ws_label or ws_label in ws_hint:
-                ws_score += 30
+def focus_compositor_herdr_window() -> bool:
+    """Focus the `herdr-app` window in Niri (layer-shell aware), Hyprland, or Sway."""
+    # 1. Niri
+    if os.environ.get("NIRI_SOCKET") and shutil.which("niri"):
+        try:
+            r = run_cmd(["niri", "msg", "-j", "windows"], timeout=1.0)
+            if r.returncode == 0 and r.stdout.strip():
+                windows = json.loads(r.stdout)
+                win_id = None
+                for w in windows or []:
+                    if not isinstance(w, dict):
+                        continue
+                    app_id = str(w.get("app_id") or "").lower()
+                    title = str(w.get("title") or "").lower()
+                    if app_id == "herdr-app" or "herdr-app" in app_id or title == "herdr":
+                        win_id = str(w.get("id"))
+                        break
+                if win_id:
+                    for _ in range(28):
+                        blocking = False
+                        lr = run_cmd(["niri", "msg", "-j", "layers"], timeout=0.8)
+                        if lr.returncode == 0 and lr.stdout.strip():
+                            for layer in json.loads(lr.stdout) or []:
+                                ki = str(layer.get("keyboard_interactivity") or "none").lower()
+                                ns = str(layer.get("namespace") or "")
+                                if ki == "exclusive" or (ns.startswith("dms:") and ki != "none"):
+                                    blocking = True
+                                    break
+                        run_cmd(["niri", "msg", "action", "focus-window", "--id", win_id], timeout=0.8)
+                        fr = run_cmd(["niri", "msg", "-j", "focused-window"], timeout=0.8)
+                        if fr.returncode == 0 and fr.stdout.strip():
+                            fw = json.loads(fr.stdout)
+                            if isinstance(fw, dict) and str(fw.get("id")) == win_id and not blocking:
+                                return True
+                        time.sleep(0.025)
+                    return True
+        except Exception:
+            pass
 
-        if ws_score > best_ws_score:
-            best_ws_score = ws_score
-            inferred_tab = f"{ws_id}:t{tab_num}" if (tab_num and m_backend == "herdr" and ws_id) else ""
-            best_ws = (m_backend, m_id, ws_id, inferred_tab, str(ws.get("label") or ""))
+    # 2. Hyprland
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+        try:
+            r = run_cmd(["hyprctl", "dispatch", "focuswindow", "class:^(herdr-app)$"], timeout=1.0)
+            return r.returncode == 0
+        except Exception:
+            pass
 
-        for ag in ws.get("agents") or []:
-            score = ws_score
-            ag_name = str(ag.get("agent") or "").lower()
-            ag_status = str(ag.get("agent_status") or "").lower()
-            ag_tab = str(ag.get("tab_id") or "")
-            ag_title = str(ag.get("title") or "").lower()
-            ag_sub = str(ag.get("subtitle") or "").lower()
+    # 3. Sway / i3
+    if os.environ.get("SWAYSOCK") and shutil.which("swaymsg"):
+        try:
+            r = run_cmd(["swaymsg", '[app_id="herdr-app"] focus'], timeout=1.0)
+            return r.returncode == 0
+        except Exception:
+            pass
 
-            if agent_hint and ag_name == agent_hint:
-                score += 25
-            if status_hint and ag_status == status_hint:
-                score += 20
-            if tab_num and ag_tab.lower().endswith(f":t{tab_num}"):
-                score += 35
-            if extra_hint:
-                if extra_hint == ag_title or extra_hint == ag_sub:
-                    score += 35
-                elif extra_hint in ag_title or extra_hint in ag_sub:
-                    score += 20
+    return False
 
-            if score > best_agent_score:
-                best_agent_score = score
-                best_agent = (
-                    m_backend,
-                    m_id,
-                    str(ag.get("pane_id") or ""),
-                    ws_id,
-                    ag_tab or (f"{ws_id}:t{tab_num}" if (tab_num and m_backend == "herdr" and ws_id) else ""),
-                    str(ws.get("label") or ""),
-                )
 
-if best_agent and best_agent_score >= 45:
-    print("\x1f".join(["agent", *best_agent]))
-elif best_ws and best_ws_score >= 40:
-    print("\x1f".join(["workspace", *best_ws]))
-else:
-    print("window\x1fherdr\x1flocal")
-PY
-    )"
+def cmd_focus_agent(addr: str, pane_id: str = "", space_id: str = "", tab_id: str = "") -> int:
+    if not addr and not pane_id:
+        ensure_herdr_window_open()
+        focus_compositor_herdr_window()
+        return 0
 
-    if [[ -n "$resolved" ]]; then
-        local r_kind r_backend r_machine r_target r_ws r_tab r_ws_label
-        # \x1f (not tab): IFS whitespace would collapse empty fields and shift the tab/label.
-        IFS=$'\x1f' read -r r_kind r_backend r_machine r_target r_ws r_tab r_ws_label <<<"$resolved"
-        if [[ "$r_kind" == "agent" && -n "$r_target" ]]; then
-            exec "$0" agent "$r_backend" "$r_machine" "$r_target" "${r_ws:-}" "${r_tab:-}" "${r_ws_label:-}"
-        elif [[ "$r_kind" == "workspace" && -n "$r_target" ]]; then
-            exec "$0" workspace "$r_backend" "$r_machine" "$r_target" "${r_ws:-}" "${r_tab:-}"
-        fi
-    fi
+    ensure_herdr_window_open()
+    ok = False
+    if addr:
+        ok, _ = herdr_do("agent.focus", {"terminal": addr})
+    if not ok:
+        if space_id:
+            herdr_do("space.select", {"id": space_id})
+        if tab_id:
+            herdr_do("tab.select", {"id": tab_id})
+        if pane_id:
+            ok, _ = herdr_do("pane.focus", {"pane": pane_id})
+        if not ok and addr:
+            ok, _ = herdr_do("pane.focus", {"terminal": addr})
+        if not ok and addr:
+            # Headless or background terminal: peek it over current tab
+            herdr_do("terminal.peek", {"terminal": addr})
 
-    focus_niri_herdr_window "local" "" "0"
-    exit 0
-}
+    focus_compositor_herdr_window()
+    return 0
 
-ensure_runtime_env
 
-if [[ "$kind" == "reemit-notification" ]]; then
-    notif_summary="${2:-}"
-    notif_body="${3:-}"
-    command -v dms >/dev/null 2>&1 || exit 0
-    # Posted as "Dux Herdr Fleet" (not "herdr"), so DMS does not deduplicate it against
-    # the original and the widget does not intercept it again. -A waits for the click.
-    action="$(
-        timeout 120 dms notify \
-            --expire-time 15000 \
-            --app-name "Dux Herdr Fleet" \
-            --icon utilities-terminal \
-            --hint boolean:suppress-sound:true \
-            --action default=Open \
-            -- "$notif_summary" "$notif_body" 2>/dev/null || true
-    )"
-    if [[ "$action" == "default" ]]; then
-        resolve_notification_and_focus "$notif_summary" "$notif_body"
-    fi
-    exit 0
-fi
+def cmd_focus_space(space_id: str, machine_id: str = "", first_terminal: str = "") -> int:
+    ensure_herdr_window_open()
+    if space_id:
+        ok, _ = herdr_do("space.select", {"id": space_id})
+        if not ok and machine_id and machine_id != "local" and "/" not in space_id:
+            herdr_do("space.select", {"id": f"{machine_id}/{space_id}"})
+    if first_terminal:
+        ok, _ = herdr_do("pane.focus", {"terminal": first_terminal})
+        if not ok:
+            herdr_do("agent.focus", {"terminal": first_terminal})
+    focus_compositor_herdr_window()
+    return 0
 
-if [[ "$kind" == "notification" ]]; then
-    notif_summary="${2:-}"
-    notif_body="${3:-}"
-    resolve_notification_and_focus "$notif_summary" "$notif_body"
-fi
 
-if [[ "$kind" == "window" ]]; then
-    if [[ "$backend" == "hc" ]]; then
-        ensure_hc_window_open
-        focus_niri_hc_window
-    else
-        focus_niri_herdr_window "$machine" "" "0"
-    fi
-    exit 0
-fi
+def cmd_focus_urgent(script_dir: str) -> int:
+    collector = os.path.join(script_dir, "collect-fleet")
+    try:
+        r = run_cmd([sys.executable, collector], timeout=3.5)
+        data = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else {}
+    except Exception:
+        data = {}
 
-if [[ "$backend" == "hc" ]]; then
-    ensure_hc_window_open
-    hc_host="${machine#hc:}"
-    hc_prefix=""
-    if [[ -n "$hc_host" && "$hc_host" != "local" ]]; then
-        hc_prefix="${hc_host}/"
-    fi
-    if [[ "$kind" == "workspace" && -n "$target_id" && "$target_id" != "unassigned" ]]; then
-        if [[ "$target_id" != hc-* ]]; then
-            herdr-app do space.select --id "$target_id" >/dev/null 2>&1 \
-                || ([[ -n "$hc_prefix" && "$target_id" != *"/"* ]] && herdr-app do space.select --id "${hc_prefix}${target_id}" >/dev/null 2>&1) \
-                || true
-        fi
-        if [[ -n "$tab_id" ]]; then
-            herdr-app do tab.select --id "$tab_id" >/dev/null 2>&1 \
-                || ([[ -n "$hc_prefix" && "$tab_id" != *"/"* ]] && herdr-app do tab.select --id "${hc_prefix}${tab_id}" >/dev/null 2>&1) \
-                || true
-        fi
-        if [[ -n "$first_pane_id" ]]; then
-            herdr-app do pane.focus --terminal "$first_pane_id" >/dev/null 2>&1 \
-                || herdr-app do agent.focus --terminal "$first_pane_id" >/dev/null 2>&1 \
-                || true
-        fi
-    elif [[ "$kind" == "agent" && -n "$target_id" ]]; then
-        if [[ -n "$workspace_id" && "$workspace_id" != "unassigned" && "$workspace_id" != hc-* ]]; then
-            herdr-app do space.select --id "$workspace_id" >/dev/null 2>&1 \
-                || ([[ -n "$hc_prefix" && "$workspace_id" != *"/"* ]] && herdr-app do space.select --id "${hc_prefix}${workspace_id}" >/dev/null 2>&1) \
-                || true
-        fi
-        if [[ -n "$tab_id" ]]; then
-            herdr-app do tab.select --id "$tab_id" >/dev/null 2>&1 \
-                || ([[ -n "$hc_prefix" && "$tab_id" != *"/"* ]] && herdr-app do tab.select --id "${hc_prefix}${tab_id}" >/dev/null 2>&1) \
-                || true
-        fi
-        herdr-app do pane.focus --terminal "$target_id" >/dev/null 2>&1 \
-            || herdr-app do agent.focus --terminal "$target_id" >/dev/null 2>&1 \
-            || true
-    fi
-    focus_niri_hc_window
-    exit 0
-fi
+    agents = data.get("agents") or []
+    target = None
+    for pred in (
+        lambda a: a.get("agent_status") == "blocked",
+        lambda a: a.get("agent_status") == "done" and a.get("unseen"),
+        lambda a: a.get("agent_status") == "done",
+        lambda a: a.get("agent_status") == "working",
+        lambda a: True,
+    ):
+        for ag in agents:
+            if pred(ag):
+                target = ag
+                break
+        if target:
+            break
 
-herdr_cmd=(herdr)
-if [[ -n "$machine" && "$machine" != "local" ]]; then
-    herdr_cmd=(herdr --machine "$machine")
-fi
+    if target:
+        return cmd_focus_agent(
+            str(target.get("address") or ""),
+            str(target.get("pane_id") or ""),
+            str(target.get("space_id") or ""),
+            str(target.get("tab_id") or ""),
+        )
 
-focus_herdr_pane() {
-    local target_machine="${1:-local}"
-    local pane_id="${2:-}"
-    [[ -n "$pane_id" ]] || return 0
-    "${herdr_cmd[@]}" agent focus "$pane_id" >/dev/null 2>&1 \
-        || focus_herdr_pane_rpc "$target_machine" "$pane_id" \
-        || true
-}
+    ensure_herdr_window_open()
+    focus_compositor_herdr_window()
+    return 0
 
-focus_herdr_target_on_server() {
-    if [[ "$kind" == "workspace" && -n "$target_id" ]]; then
-        if [[ -n "$first_pane_id" && ( -z "$machine" || "$machine" == "local" ) ]]; then
-            focus_herdr_pane "$machine" "$first_pane_id"
-        fi
-        "${herdr_cmd[@]}" workspace focus "$target_id" >/dev/null 2>&1 || true
-        if [[ -n "$tab_id" ]]; then
-            "${herdr_cmd[@]}" tab focus "$tab_id" >/dev/null 2>&1 || true
-        fi
-        if [[ -n "$first_pane_id" ]]; then
-            focus_herdr_pane "$machine" "$first_pane_id"
-        fi
-    elif [[ "$kind" == "agent" && -n "$target_id" ]]; then
-        if [[ -z "$machine" || "$machine" == "local" ]]; then
-            focus_herdr_pane "$machine" "$target_id"
-        fi
-        if [[ -n "$workspace_id" ]]; then
-            "${herdr_cmd[@]}" workspace focus "$workspace_id" >/dev/null 2>&1 || true
-        fi
-        if [[ -n "$tab_id" ]]; then
-            "${herdr_cmd[@]}" tab focus "$tab_id" >/dev/null 2>&1 || true
-        fi
-        focus_herdr_pane "$machine" "$target_id"
-    fi
-}
 
-HERDR_SWITCHED_ENDPOINT=0
-HERDR_SWITCH_CONFIRMED=0
-HERDR_SWITCH_FAILED=0
-focus_niri_herdr_window "$machine" "$workspace_label" "1"
-if [[ "$HERDR_SWITCHED_ENDPOINT" == "1" ]]; then
-    # Give the client a moment to attach to the newly selected endpoint.
-    sleep 0.15
-fi
-focus_herdr_target_on_server
-flog "done kind=$kind machine=$machine target=$target_id switched=$HERDR_SWITCHED_ENDPOINT confirmed=$HERDR_SWITCH_CONFIRMED failed=$HERDR_SWITCH_FAILED"
-if [[ "$HERDR_SWITCH_FAILED" == "1" ]] && command -v dms >/dev/null 2>&1; then
-    # Server-side focus was applied; the client just needs the user to pick the machine.
-    dms notify --app-name "Dux Herdr Fleet" --icon utilities-terminal --expire-time 6000 -- \
-        "herdr: switch to ${machine}" \
-        "The pane is focused on ${machine}. Select that machine in herdr (workspace picker or sidebar) to see it." \
-        >/dev/null 2>&1 || true
-fi
+def cmd_read(addr: str, max_lines: int = 16) -> int:
+    if not addr:
+        print(json.dumps({"ok": False, "error": "Missing terminal address"}))
+        return 1
+    try:
+        r = run_cmd(["hc", "read", addr], timeout=3.5)
+        if r.returncode != 0:
+            err = (r.stderr or r.stdout or f"exit {r.returncode}").strip()
+            print(json.dumps({"ok": False, "address": addr, "error": err}))
+            return 0
+        cleaned = ANSI_ESCAPE_RE.sub("", r.stdout or "").replace("\r\n", "\n").replace("\r", "\n")
+        lines = [ln.rstrip() for ln in cleaned.split("\n")]
+        while lines and not lines[-1].strip():
+            lines.pop()
+        tail = lines[-max_lines:] if len(lines) > max_lines else lines
+        print(json.dumps({"ok": True, "address": addr, "text": "\n".join(tail)}, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "address": addr, "error": str(exc)}))
+        return 0
 
-exit 0
+
+def cmd_send(addr: str, text: str, force: bool = False) -> int:
+    if not addr:
+        print(json.dumps({"ok": False, "error": "Missing terminal address"}))
+        return 1
+    cmd = ["hc", "send"]
+    if force:
+        cmd.append("--force")
+    cmd.extend([addr, text])
+    try:
+        r = run_cmd(cmd, timeout=5.0)
+        if r.returncode == 0:
+            print(json.dumps({"ok": True, "address": addr}))
+        else:
+            err = (r.stderr or r.stdout or f"exit {r.returncode}").strip()
+            print(json.dumps({"ok": False, "address": addr, "error": err}))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "address": addr, "error": str(exc)}))
+        return 0
+
+
+def cmd_interrupt(addr: str) -> int:
+    if not addr:
+        print(json.dumps({"ok": False, "error": "Missing terminal address"}))
+        return 1
+    try:
+        r = run_cmd(["hc", "interrupt", "--timeout", "3", addr], timeout=5.0)
+        print(json.dumps({"ok": r.returncode == 0, "address": addr, "output": (r.stdout or r.stderr or "").strip()}))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "address": addr, "error": str(exc)}))
+        return 0
+
+
+def cmd_pin(addr: str, pinned: bool) -> int:
+    if not addr:
+        return 1
+    if herdr_app_is_open():
+        ok, _ = herdr_do("terminal.pin", {"terminal": addr, "pinned": pinned})
+        if ok:
+            print(json.dumps({"ok": True, "address": addr, "pinned": pinned}))
+            return 0
+    lbl = "herdr.pinned=1" if pinned else "herdr.pinned="
+    r = run_cmd(["hc", "label", addr, lbl], timeout=3.0)
+    print(json.dumps({"ok": r.returncode == 0, "address": addr, "pinned": pinned}))
+    return 0
+
+
+def cmd_kill(addr: str) -> int:
+    if not addr:
+        return 1
+    ok = False
+    if herdr_app_is_open():
+        ok, _ = herdr_do("terminal.kill", {"terminal": addr})
+    if not ok:
+        r = run_cmd(["hc", "kill", addr], timeout=4.0)
+        ok = r.returncode == 0
+    print(json.dumps({"ok": ok, "address": addr}))
+    return 0
+
+
+def cmd_rm(addr: str) -> int:
+    if not addr:
+        return 1
+    r = run_cmd(["hc", "rm", addr], timeout=4.0)
+    print(json.dumps({"ok": r.returncode == 0, "address": addr}))
+    return 0
+
+
+def cmd_rm_all_finished() -> int:
+    try:
+        r = run_cmd(["hc", "ls", "--all", "--json"], timeout=6.0)
+        data = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else {}
+        addrs = [
+            str(t.get("address"))
+            for t in (data.get("terminals") or [])
+            if isinstance(t, dict) and t.get("state") == "finished" and t.get("address")
+        ]
+        removed = 0
+        if addrs:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(addrs))) as pool:
+                results = list(pool.map(lambda a: run_cmd(["hc", "rm", a], timeout=3.0), addrs))
+            removed = sum(1 for res in results if res.returncode == 0)
+        print(json.dumps({"ok": True, "removed": removed}))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 0
+
+
+def cmd_spawn(mode: str, machine: str, argv_json: str, folder: str, name: str, task: str) -> int:
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    is_local = not machine or machine == "local"
+    try:
+        argv = json.loads(argv_json) if argv_json else []
+        if not isinstance(argv, list):
+            argv = []
+    except Exception:
+        argv = [argv_json] if argv_json else []
+
+    clean_folder = (folder or "").strip()
+    if is_local:
+        if clean_folder == "~":
+            clean_folder = home
+        elif clean_folder.startswith("~/"):
+            clean_folder = os.path.join(home, clean_folder[2:])
+    else:
+        # On remote machines, let herdr/hc resolve that machine's default home when blank/~
+        if clean_folder in ("~", ""):
+            clean_folder = ""
+
+    clean_name = (name or "").strip()
+    clean_task = (task or "").strip()
+
+    if mode == "bg":
+        cmd = ["hc", "run", "--bg", "--no-parent", "--json"]
+        if not is_local:
+            cmd.extend(["--on", machine])
+        if clean_folder:
+            cmd.extend(["--cwd", clean_folder])
+        if clean_name:
+            safe_name = re.sub(r"[^a-z0-9_-]+", "-", clean_name.lower()).strip("-")[:32]
+            if safe_name:
+                cmd.extend(["--name", safe_name])
+        if argv:
+            cmd.append("--")
+            cmd.extend(str(x) for x in argv)
+            if clean_task:
+                cmd.append(clean_task)
+        r = run_cmd(cmd, timeout=6.0)
+        ok = r.returncode == 0
+        print(json.dumps({"ok": ok, "output": (r.stdout or r.stderr or "").strip()}))
+        return 0
+
+    ensure_herdr_window_open()
+    args_obj: dict[str, Any] = {"focus": True}
+    if clean_name:
+        args_obj["name"] = clean_name
+    if clean_folder:
+        args_obj["folder"] = clean_folder
+    if argv:
+        args_obj["argv"] = argv
+    if clean_task:
+        args_obj["task"] = clean_task
+
+    if mode == "tab" and is_local:
+        ok, out = herdr_do("tab.new", args_obj, timeout=5.0)
+    else:
+        args_obj["machine"] = "" if is_local else machine
+        ok, out = herdr_do("space.new", args_obj, timeout=5.0)
+
+    if ok:
+        focus_compositor_herdr_window()
+    print(json.dumps({"ok": ok, "output": out}))
+    return 0
+
+
+def cmd_notify_agent(addr: str, summary: str, body: str, urgency: str = "normal") -> int:
+    if not addr or not shutil.which("dms"):
+        return 0
+    cmd = [
+        "dms",
+        "notify",
+        "--expire-time",
+        "15000",
+        "--app-name",
+        "Dux Herdr Fleet",
+        "--icon",
+        "utilities-terminal",
+        "--urgency",
+        urgency if urgency in ("low", "normal", "critical") else "normal",
+        "--action",
+        "default=Open",
+        "--action",
+        "peek=Peek",
+        "--",
+        summary,
+        body,
+    ]
+    try:
+        r = run_cmd(cmd, timeout=120.0)
+        action = (r.stdout or "").strip()
+        if action == "default":
+            return cmd_focus_agent(addr)
+        if action == "peek":
+            ensure_herdr_window_open()
+            herdr_do("terminal.peek", {"terminal": addr})
+            focus_compositor_herdr_window()
+    except Exception:
+        pass
+    return 0
+
+
+def main() -> int:
+    ensure_runtime_env()
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    argv = sys.argv[1:]
+    kind = argv[0] if argv else "window"
+
+    if kind == "window":
+        ensure_herdr_window_open()
+        focus_compositor_herdr_window()
+        return 0
+
+    if kind == "agent":
+        addr = argv[1] if len(argv) > 1 else ""
+        pane_id = argv[2] if len(argv) > 2 else ""
+        space_id = argv[3] if len(argv) > 3 else ""
+        tab_id = argv[4] if len(argv) > 4 else ""
+        return cmd_focus_agent(addr, pane_id, space_id, tab_id)
+
+    if kind == "space":
+        space_id = argv[1] if len(argv) > 1 else ""
+        machine_id = argv[2] if len(argv) > 2 else ""
+        first_term = argv[3] if len(argv) > 3 else ""
+        return cmd_focus_space(space_id, machine_id, first_term)
+
+    if kind == "focus-urgent":
+        return cmd_focus_urgent(script_dir)
+
+    if kind == "peek":
+        addr = argv[1] if len(argv) > 1 else ""
+        if addr:
+            ensure_herdr_window_open()
+            herdr_do("terminal.peek", {"terminal": addr})
+            focus_compositor_herdr_window()
+        return 0
+
+    if kind == "keep-pane":
+        addr = argv[1] if len(argv) > 1 else ""
+        place = argv[2] if len(argv) > 2 else "tab"
+        if addr:
+            ensure_herdr_window_open()
+            herdr_do("terminal.keep", {"terminal": addr, "place": place})
+            focus_compositor_herdr_window()
+        return 0
+
+    if kind == "pin":
+        addr = argv[1] if len(argv) > 1 else ""
+        pinned = (argv[2] if len(argv) > 2 else "true").lower() in ("1", "true", "yes", "on")
+        return cmd_pin(addr, pinned)
+
+    if kind == "read":
+        addr = argv[1] if len(argv) > 1 else ""
+        max_lines = int(argv[2]) if len(argv) > 2 and argv[2].isdigit() else 16
+        return cmd_read(addr, max_lines)
+
+    if kind == "send":
+        force = "--force" in argv[3:]
+        addr = argv[1] if len(argv) > 1 else ""
+        text = argv[2] if len(argv) > 2 else ""
+        return cmd_send(addr, text, force=force)
+
+    if kind == "interrupt":
+        addr = argv[1] if len(argv) > 1 else ""
+        return cmd_interrupt(addr)
+
+    if kind == "kill":
+        addr = argv[1] if len(argv) > 1 else ""
+        return cmd_kill(addr)
+
+    if kind == "rm":
+        addr = argv[1] if len(argv) > 1 else ""
+        return cmd_rm(addr)
+
+    if kind == "rm-all-finished":
+        return cmd_rm_all_finished()
+
+    if kind == "spawn":
+        mode = argv[1] if len(argv) > 1 else "space"
+        machine = argv[2] if len(argv) > 2 else "local"
+        argv_json = argv[3] if len(argv) > 3 else "[]"
+        folder = argv[4] if len(argv) > 4 else ""
+        name = argv[5] if len(argv) > 5 else ""
+        task = argv[6] if len(argv) > 6 else ""
+        return cmd_spawn(mode, machine, argv_json, folder, name, task)
+
+    if kind == "app-cmd":
+        sub = argv[1] if len(argv) > 1 else "palette"
+        ensure_herdr_window_open()
+        if sub == "palette":
+            herdr_do("app.palette")
+        elif sub == "settings-machines":
+            herdr_do("app.settings", {"section": "machines"})
+        focus_compositor_herdr_window()
+        return 0
+
+    if kind == "notify-agent":
+        addr = argv[1] if len(argv) > 1 else ""
+        summary = argv[2] if len(argv) > 2 else "Dux Herdr Fleet"
+        body = argv[3] if len(argv) > 3 else ""
+        urgency = argv[4] if len(argv) > 4 else "normal"
+        return cmd_notify_agent(addr, summary, body, urgency)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
