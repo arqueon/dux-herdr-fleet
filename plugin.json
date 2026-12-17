@@ -3,7 +3,7 @@
   "id": "duxHerdrFleet",
   "name": "Dux Herdr Fleet",
   "description": "Multi-machine agent fleet monitor and inline triage popup for Herdr Desktop App (herdr-app) and herdr-core (hc), with per-state counts and alerts.",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "license": "MIT",
   "author": "arqueon",
   "repo": "https://github.com/arqueon/dux-herdr-fleet",

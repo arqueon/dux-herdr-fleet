@@ -30,6 +30,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -87,13 +88,42 @@ def herdr_app_sock_path() -> str:
 
 
 def herdr_app_is_open() -> bool:
-    if not shutil.which("herdr-app") or not os.path.exists(herdr_app_sock_path()):
+    sock_path = herdr_app_sock_path()
+    if not os.path.exists(sock_path):
         return False
+    deadline = time.monotonic() + 0.3
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        r = run_cmd(["herdr-app", "status"], timeout=1.2)
-        return r.returncode == 0
+        sock.settimeout(0.3)
+        sock.connect(sock_path)
+        sock.sendall(b'{"status":null}\n')
+        try:
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        buf = bytearray()
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False
+            sock.settimeout(rem)
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if b"\n" in chunk:
+                break
+        nl = buf.find(b"\n")
+        raw = bytes(buf[:nl]) if nl != -1 else bytes(buf)
+        parsed = json.loads(raw.decode("utf-8", errors="replace").strip())
+        return isinstance(parsed, dict) and not parsed.get("error")
     except Exception:
         return False
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
 
 
 def ensure_herdr_window_open() -> bool:

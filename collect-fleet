@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import errno
 import hashlib
 import json
 import os
@@ -238,21 +239,160 @@ def save_state_tracker(tracker_path: str, tracker: dict[str, dict[str, Any]]) ->
         pass
 
 
+class LineReader:
+    """Non-blocking binary line reader that drains all buffered bytes per wakeup."""
+
+    def __init__(self, fd: int, chunk_size: int = 65536) -> None:
+        self.fd = fd
+        self.chunk_size = chunk_size
+        self._buf = bytearray()
+        self.eof = False
+        try:
+            os.set_blocking(fd, False)
+        except OSError:
+            pass
+
+    def drain(self) -> None:
+        """Read from fd until BlockingIOError or EOF, accumulating bytes in _buf."""
+        if self.eof:
+            return
+        while True:
+            try:
+                chunk = os.read(self.fd, self.chunk_size)
+            except BlockingIOError:
+                break
+            except OSError:
+                self.eof = True
+                break
+            if not chunk:
+                self.eof = True
+                break
+            self._buf.extend(chunk)
+
+    def has_complete_line(self) -> bool:
+        return b"\n" in self._buf
+
+    def pop_one_line(self) -> str | None:
+        """Extract one complete newline-delimited UTF-8 line, preserving trailing bytes."""
+        nl = self._buf.find(b"\n")
+        if nl == -1:
+            return None
+        raw = bytes(self._buf[:nl])
+        del self._buf[: nl + 1]
+        return raw.decode("utf-8", errors="replace")
+
+    def pop_lines(self) -> list[str]:
+        """Extract all complete newline-delimited UTF-8 lines currently buffered."""
+        lines: list[str] = []
+        start = 0
+        while True:
+            nl = self._buf.find(b"\n", start)
+            if nl == -1:
+                break
+            raw = bytes(self._buf[start:nl])
+            lines.append(raw.decode("utf-8", errors="replace"))
+            start = nl + 1
+        if start:
+            del self._buf[:start]
+        return lines
+
+    def read_lines(self) -> list[str]:
+        """Drain fd and return all complete newline-delimited UTF-8 lines."""
+        self.drain()
+        return self.pop_lines()
+
+
+def query_herdr_sock(sock_path: str, payload: bytes, timeout: float = 0.25) -> tuple[str, Any]:
+    """Query herdr-app's Unix domain socket directly (one JSON line per connection)."""
+    total_budget = min(max(timeout, 0.05), 0.4)
+    deadline = time.monotonic() + total_budget
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(total_budget)
+        try:
+            sock.connect(sock_path)
+        except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError):
+            return ("closed", None)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ECONNREFUSED, errno.ECONNRESET, errno.ENOTSOCK):
+                return ("closed", None)
+            if isinstance(exc, (TimeoutError, BlockingIOError)):
+                return ("timeout", None)
+            return ("invalid", None)
+
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return ("timeout", None)
+        sock.settimeout(rem)
+        sock.sendall(payload)
+        try:
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+        buf = bytearray()
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return ("timeout", None)
+            sock.settimeout(rem)
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if b"\n" in chunk:
+                break
+
+        nl = buf.find(b"\n")
+        raw_bytes = bytes(buf[:nl]) if nl != -1 else bytes(buf)
+        raw_text = raw_bytes.decode("utf-8", errors="replace").strip()
+        if not raw_text:
+            return ("invalid", None)
+        parsed = json.loads(raw_text)
+        if not isinstance(parsed, dict) or parsed.get("error"):
+            return ("invalid", parsed)
+        return ("ok", parsed)
+    except (TimeoutError, socket.timeout, BlockingIOError):
+        return ("timeout", None)
+    except (ConnectionResetError, BrokenPipeError):
+        return ("closed", None)
+    except (json.JSONDecodeError, OSError, ValueError):
+        return ("invalid", None)
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
 def fetch_events_snapshot(timeout: float = 3.0) -> dict[str, dict[str, Any]] | None:
     """Read line 1 of `hc events --json` (~5 ms) for full Terminal objects across all machines."""
     proc = None
     try:
         proc = subprocess.Popen(
             ["hc", "events", "--json"],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            text=True,
+            bufsize=0,
         )
         assert proc.stdout is not None
-        ready, _, _ = select.select([proc.stdout], [], [], timeout)
-        if not ready:
-            return None
-        line = proc.stdout.readline()
+        fd = proc.stdout.fileno()
+        os.set_blocking(fd, False)
+        reader = LineReader(fd)
+        deadline = time.monotonic() + timeout
+        line: str | None = None
+        while line is None:
+            reader.drain()
+            line = reader.pop_one_line()
+            if line is not None or reader.eof:
+                break
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return None
+            ready, _, _ = select.select([fd], [], [], rem)
+            if not ready:
+                return None
         if not line:
             return None
         parsed = json.loads(line)
@@ -274,19 +414,25 @@ def fetch_events_snapshot(timeout: float = 3.0) -> dict[str, dict[str, Any]] | N
             except Exception:
                 try:
                     proc.kill()
+                    proc.wait(timeout=0.3)
                 except Exception:
                     pass
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
 
 
 class RuntimeCache:
     """Caches machine/server metadata and herdr-app layout across watch-loop events.
 
-    Prevents spawning subprocesses on idle ticks, heartbeats, or routine OSC 7501
-    progress/title updates, and skips `herdr-app` completely when its socket or
-    binary is absent.
+    Queries `herdr-app.sock` directly over AF_UNIX (0 subprocesses) with timeout
+    backoff and automatic CLI fallback after 3 consecutive invalid responses.
     """
 
     MACHINE_TTL_S = 300.0
+    TIMEOUT_BACKOFF_S = (1.0, 2.0, 5.0)
 
     def __init__(self, home: str) -> None:
         self.app_home = os.environ.get("HERDR_APP_HOME") or os.path.join(home, ".config", "herdr-app")
@@ -311,6 +457,10 @@ class RuntimeCache:
         self._dead_sock_sig: tuple[int, int, int] | None = None
         self._herdr_bin: str | None = None
         self._herdr_bin_checked_at: float = 0.0
+        self.retry_app_at: float = 0.0
+        self._timeout_attempts: int = 0
+        self._consecutive_invalid: int = 0
+        self._use_cli_fallback: bool = False
 
     @staticmethod
     def _stat_sig(path: str) -> tuple[int, int, int] | None:
@@ -326,6 +476,11 @@ class RuntimeCache:
             self._herdr_bin_checked_at = now
         return bool(self._herdr_bin)
 
+    def _schedule_app_retry(self, now: float) -> None:
+        delay = self.TIMEOUT_BACKOFF_S[min(self._timeout_attempts, len(self.TIMEOUT_BACKOFF_S) - 1)]
+        self._timeout_attempts += 1
+        self.retry_app_at = now + delay
+
     def sync_disk_files(self) -> bool:
         changed = False
         first = not self._initialized_disk
@@ -340,10 +495,13 @@ class RuntimeCache:
                     self.view_json = read_json_file(self.view_path) or {}
                 elif path == self.shared_path:
                     self.shared_json = read_json_file(self.shared_path) or {}
-                elif path == self.sock_path and sig is None:
-                    self.app_ls = None
-                    self.app_status = None
+                elif path == self.sock_path:
                     self._dead_sock_sig = None
+                    self._timeout_attempts = 0
+                    self.retry_app_at = 0.0
+                    if sig is None:
+                        self.app_ls = None
+                        self.app_status = None
 
         if changed:
             self.app_dirty = True
@@ -354,8 +512,66 @@ class RuntimeCache:
         self.machines_fetched_at = 0.0
         self.app_dirty = True
 
-    def mark_app_dirty(self) -> None:
+    def mark_app_dirty(self, force_reprobe: bool = False) -> None:
         self.app_dirty = True
+        if force_reprobe:
+            self._dead_sock_sig = None
+            self.retry_app_at = 0.0
+
+    def _fetch_app_via_sock(self, now: float, sock_sig: tuple[int, int, int]) -> None:
+        ls_kind, ls_res = query_herdr_sock(self.sock_path, b'{"ls":null}\n', timeout=0.25)
+        if ls_kind == "ok" and not isinstance(ls_res.get("spaces"), list):
+            ls_kind, ls_res = "invalid", ls_res
+
+        if ls_kind == "ok":
+            st_kind, st_res = query_herdr_sock(self.sock_path, b'{"status":null}\n', timeout=0.25)
+            self.app_dirty = False
+            if st_kind == "ok":
+                self.app_ls = ls_res
+                self.app_status = st_res
+                self._dead_sock_sig = None
+                self._timeout_attempts = 0
+                self.retry_app_at = 0.0
+                self._consecutive_invalid = 0
+            elif st_kind == "closed":
+                self.app_ls = None
+                self.app_status = None
+                self._dead_sock_sig = sock_sig
+                self._timeout_attempts = 0
+                self.retry_app_at = 0.0
+                self._consecutive_invalid = 0
+            elif st_kind == "timeout":
+                self.app_ls = ls_res
+                if self.app_status is None:
+                    self.app_status = {}
+                self._dead_sock_sig = None
+                self._consecutive_invalid = 0
+                self._schedule_app_retry(now)
+            else:
+                self.app_ls = ls_res
+                if self.app_status is None:
+                    self.app_status = {}
+                self._dead_sock_sig = None
+                self._consecutive_invalid += 1
+                if self._consecutive_invalid >= 3:
+                    self._use_cli_fallback = True
+            return
+
+        self.app_dirty = False
+        if ls_kind == "closed":
+            self.app_ls = None
+            self.app_status = None
+            self._dead_sock_sig = sock_sig
+            self._timeout_attempts = 0
+            self.retry_app_at = 0.0
+            self._consecutive_invalid = 0
+        elif ls_kind == "timeout":
+            self._consecutive_invalid = 0
+            self._schedule_app_retry(now)
+        else:
+            self._consecutive_invalid += 1
+            if self._consecutive_invalid >= 3:
+                self._use_cli_fallback = True
 
     def fetch_context(
         self,
@@ -363,6 +579,10 @@ class RuntimeCache:
     ) -> tuple[dict[str, Any], dict[str, Any], Any, Any, Any, Any]:
         self.sync_disk_files()
         now = time.monotonic()
+
+        if self.retry_app_at > 0.0 and now >= self.retry_app_at:
+            self.retry_app_at = 0.0
+            self.app_dirty = True
 
         unknown_prefix = any(
             "/" in addr and addr.split("/", 1)[0] not in self.known_machine_prefixes
@@ -376,20 +596,34 @@ class RuntimeCache:
         )
 
         sock_sig = self._file_sigs.get(self.sock_path)
-        if sock_sig is None or sock_sig == self._dead_sock_sig or not self._has_herdr_binary(now):
-            if sock_sig is None or not self._has_herdr_binary(now):
+        if sock_sig is None or sock_sig == self._dead_sock_sig:
+            if sock_sig is None:
                 self.app_ls = None
                 self.app_status = None
+                self.retry_app_at = 0.0
             self.app_dirty = False
             need_app = False
         else:
             need_app = self.app_dirty
 
-        if need_app or need_machines or need_server:
+        need_app_cli = False
+        if need_app and not self._use_cli_fallback:
+            self._fetch_app_via_sock(now, sock_sig)
+            if self._use_cli_fallback and self._has_herdr_binary(now):
+                need_app_cli = True
+        elif need_app and self._use_cli_fallback:
+            if self._has_herdr_binary(now):
+                need_app_cli = True
+            else:
+                self.app_ls = None
+                self.app_status = None
+                self.app_dirty = False
+
+        if need_app_cli or need_machines or need_server:
             tasks: dict[str, concurrent.futures.Future[Any]] = {}
-            max_w = (2 if need_app else 0) + (1 if need_machines else 0) + (1 if need_server else 0)
+            max_w = (2 if need_app_cli else 0) + (1 if need_machines else 0) + (1 if need_server else 0)
             with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_w)) as pool:
-                if need_app:
+                if need_app_cli:
                     tasks["app_ls"] = pool.submit(run_json_cmd, ["herdr-app", "ls"], 1.2)
                     tasks["app_st"] = pool.submit(run_json_cmd, ["herdr-app", "status"], 1.0)
                 if need_machines:
@@ -397,7 +631,7 @@ class RuntimeCache:
                 if need_server:
                     tasks["srv"] = pool.submit(run_json_cmd, ["hc", "server", "status", "--json"], 1.0)
 
-                if need_app:
+                if need_app_cli:
                     ls_res = tasks["app_ls"].result()
                     st_res = tasks["app_st"].result()
                     self.app_dirty = False
@@ -438,6 +672,38 @@ class RuntimeCache:
             self.machines_resp,
             self.server_status,
         )
+
+
+def get_raw_osc_state(term: dict[str, Any]) -> str:
+    st_obj = term.get("status")
+    if isinstance(st_obj, dict):
+        return str(st_obj.get("state") or "").strip().lower()
+    if isinstance(st_obj, str):
+        return st_obj.strip().lower()
+    return ""
+
+
+def parse_seen_label(labels: dict[str, Any]) -> int | None:
+    if not isinstance(labels, dict) or "herdr.seen" not in labels:
+        return None
+    raw = str(labels["herdr.seen"]).strip() if labels["herdr.seen"] is not None else ""
+    if raw and raw.lstrip("-").isdigit():
+        try:
+            return int(raw)
+        except ValueError:
+            return None
+    return None
+
+
+def compute_seen_done(term: dict[str, Any], att_entry: Any) -> bool:
+    labels = term.get("labels") if isinstance(term.get("labels"), dict) else {}
+    turn_val = int(term.get("turn") or 0)
+    if "herdr.seen" in labels:
+        seen_val = parse_seen_label(labels)
+        return seen_val is not None and turn_val <= seen_val
+    if isinstance(att_entry, dict) and "seen" in att_entry:
+        return bool(att_entry.get("seen"))
+    return False
 
 
 def flatten_msg(raw_msg: str | None, max_len: int = 135) -> str:
@@ -488,16 +754,10 @@ def parse_terminal_status(
     is_known_agent = prog_low in KNOWN_AGENTS or any(prog_low.startswith(k + "-") for k in ("claude", "codex", "agy"))
     is_plain_shell = prog_low in PLAIN_SHELLS and not has_osc_status
 
-    # In Herdr App, looking at a `done` agent marks it seen and turns its effective
-    # status in the Agents sidebar from `done` into `idle`. Follow `herdr-app ls` when
-    # open, or `view.json` attention.seen when the window is closed.
+    # `raw_state` from hc events is always authoritative for blocked/error/working/idle.
+    # For Done -> Idle, `seen_done` (derived primarily from `labels["herdr.seen"]`) flips done -> idle.
     effective_state = raw_state
-    if app_st in ("blocked", "working", "done", "idle"):
-        if raw_state == "error" and app_st == "blocked":
-            effective_state = "error"
-        else:
-            effective_state = app_st
-    elif raw_state == "done" and seen_done:
+    if raw_state == "done" and seen_done:
         effective_state = "idle"
 
     if effective_state == "error":
@@ -817,18 +1077,13 @@ def build_fleet_payload(
     attention_map = view_json.get("attention") if isinstance(view_json.get("attention"), dict) else {}
     listed_status: dict[str, str] = {}
     parsed_by_addr: dict[str, dict[str, Any]] = {}
+    seen_done_by_addr: dict[str, bool] = {}
 
     for addr, term in live_terms.items():
         pl = pane_placement.get(addr)
         att_entry = attention_map.get(addr) if isinstance(attention_map, dict) else None
-        labels = term.get("labels") or {}
-        turn_val = int(term.get("turn") or 0)
-        seen_str = str(labels.get("herdr.seen") or "")
-        seen_done = False
-        if isinstance(att_entry, dict) and "seen" in att_entry:
-            seen_done = bool(att_entry.get("seen"))
-        elif seen_str.isdigit():
-            seen_done = turn_val <= int(seen_str)
+        seen_done = compute_seen_done(term, att_entry)
+        seen_done_by_addr[addr] = seen_done
         pinfo = parse_terminal_status(
             term,
             fallback_app=(pl or {}).get("app_hint", ""),
@@ -1018,14 +1273,9 @@ def build_fleet_payload(
         fg = term.get("foreground") if isinstance(term.get("foreground"), dict) else {}
         cwd = shorten_cwd(str(fg.get("cwd") or term.get("cwd") or pl["space_folder"] or ""), home)
         turn = int(term.get("turn") or 0)
-        seen_turn_str = str(labels.get("herdr.seen") or "")
-        seen_turn = int(seen_turn_str) if seen_turn_str.isdigit() else turn
-
-        att_entry = attention_map.get(addr) if isinstance(attention_map, dict) else None
-        if isinstance(att_entry, dict) and "seen" in att_entry:
-            unseen = (not bool(att_entry.get("seen"))) and pinfo["section_status"] in ("blocked", "done")
-        else:
-            unseen = (turn > seen_turn) and pinfo["section_status"] in ("blocked", "done")
+        raw_osc = pinfo["osc_state"]
+        seen_done = seen_done_by_addr.get(addr, False)
+        unseen = raw_osc == "done" and not seen_done
 
         m_id = pl["machine_id"]
         m_meta = machines_meta.get(m_id, machines_meta["local"])
@@ -1405,6 +1655,9 @@ def build_transition_alert(
     }
 
 
+SPACE_TAB_LABELS = ("herdr.space", "herdr.tab", "where")
+
+
 def watch_loop(args: argparse.Namespace, home: str, tracker_path: str) -> int:
     stop_requested = False
 
@@ -1419,24 +1672,88 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str) -> int:
     runtime_cache = RuntimeCache(home)
     last_hash = ""
     backoff = 1.0
+    had_good_snapshot = False
+    grace_retry_used = False
+
+    stdin_reader: LineReader | None = None
+    stdin_fd: int | None = None
+    if getattr(args, "control_stdin", False):
+        try:
+            stdin_fd = sys.stdin.fileno()
+            os.set_blocking(stdin_fd, False)
+            stdin_reader = LineReader(stdin_fd)
+        except Exception:
+            stdin_reader = None
+            stdin_fd = None
+
+    def sleep_interruptible(seconds: float) -> None:
+        nonlocal stop_requested
+        deadline = time.monotonic() + seconds
+        while not stop_requested:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            if stdin_reader is not None and not stdin_reader.eof and stdin_fd is not None:
+                try:
+                    rlist, _, _ = select.select([stdin_fd], [], [], min(0.25, rem))
+                except InterruptedError:
+                    continue
+                if stdin_fd in rlist:
+                    stdin_reader.drain()
+                    if stdin_reader.eof:
+                        stop_requested = True
+                        break
+            else:
+                time.sleep(min(0.1, rem))
 
     while not stop_requested:
         proc = None
         try:
             proc = subprocess.Popen(
                 ["hc", "events", "--json"],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                text=True,
-                bufsize=1,
+                bufsize=0,
             )
             assert proc.stdout is not None
-            ready, _, _ = select.select([proc.stdout], [], [], 5.0)
-            if not ready:
+            hc_fd = proc.stdout.fileno()
+            os.set_blocking(hc_fd, False)
+            hc_reader = LineReader(hc_fd)
+
+            # Read initial snapshot line (~164 KB, may require multiple reads),
+            # keeping any trailing bytes/lines inside hc_reader._buf.
+            first_line: str | None = None
+            snap_deadline = time.monotonic() + 5.0
+            while first_line is None and not stop_requested:
+                hc_reader.drain()
+                first_line = hc_reader.pop_one_line()
+                if first_line is not None or hc_reader.eof:
+                    break
+                rem = snap_deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                wait_fds = [hc_fd]
+                if stdin_reader is not None and not stdin_reader.eof and stdin_fd is not None:
+                    wait_fds.append(stdin_fd)
+                try:
+                    ready, _, _ = select.select(wait_fds, [], [], rem)
+                except InterruptedError:
+                    continue
+                if not ready:
+                    break
+                if stdin_reader is not None and stdin_fd is not None and stdin_fd in ready:
+                    stdin_reader.drain()
+                    if stdin_reader.eof:
+                        stop_requested = True
+                        break
+
+            if stop_requested:
+                break
+            if first_line is None:
+                if hc_reader.eof:
+                    raise RuntimeError("hc events closed before snapshot")
                 raise RuntimeError("hc events initial snapshot timed out")
-            first_line = proc.stdout.readline()
-            if not first_line:
-                raise RuntimeError("hc events closed before snapshot")
 
             snap = json.loads(first_line)
             terminals_by_addr: dict[str, dict[str, Any]] = {}
@@ -1450,9 +1767,10 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str) -> int:
 
             backoff = 1.0
             runtime_cache.invalidate_stream()
+            last_emit_at = 0.0
 
             def emit_if_changed(force: bool = False) -> None:
-                nonlocal last_hash
+                nonlocal last_hash, last_emit_at
                 payload, dirty = build_fleet_payload(
                     terminals_by_addr,
                     home=home,
@@ -1469,26 +1787,84 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str) -> int:
                     last_hash = digest
                     sys.stdout.write(encoded + "\n")
                     sys.stdout.flush()
+                    last_emit_at = time.monotonic()
 
             emit_if_changed(force=True)
+            had_good_snapshot = True
+            grace_retry_used = False
 
             dirty_pending = False
+            force_emit_pending = False
             next_flush_at = 0.0
             last_disk_check = time.monotonic()
+            consecutive_json_errors = 0
+
+            def schedule_flush(delay_s: float) -> None:
+                nonlocal dirty_pending, next_flush_at
+                now_t = time.monotonic()
+                target = max(now_t + delay_s, last_emit_at + 0.050)
+                if not dirty_pending:
+                    dirty_pending = True
+                    next_flush_at = target
+                else:
+                    next_flush_at = min(next_flush_at, target)
 
             while not stop_requested:
-                now = time.monotonic()
-                if dirty_pending:
-                    wait_s = max(0.0, next_flush_at - now)
-                else:
-                    wait_s = 10.0
+                # Drain any already-buffered complete lines (e.g. trailing bytes after initial snapshot)
+                # BEFORE sleeping in select().
+                hc_lines = hc_reader.pop_lines()
+                stdin_lines = stdin_reader.pop_lines() if stdin_reader is not None else []
 
-                rlist, _, _ = select.select([proc.stdout], [], [], wait_s)
-                if rlist:
-                    line = proc.stdout.readline()
-                    if not line:
+                if not hc_lines and not stdin_lines:
+                    if hc_reader.eof:
+                        raise RuntimeError("hc events stream closed unexpectedly")
+                    if stdin_reader is not None and stdin_reader.eof:
+                        stop_requested = True
                         break
-                    msg = json.loads(line)
+
+                    now = time.monotonic()
+                    wait_s = 10.0
+                    if dirty_pending:
+                        wait_s = min(wait_s, max(0.0, next_flush_at - now))
+                    if runtime_cache.retry_app_at > 0.0:
+                        wait_s = min(wait_s, max(0.0, runtime_cache.retry_app_at - now))
+
+                    read_fds = [hc_fd]
+                    if stdin_reader is not None and not stdin_reader.eof and stdin_fd is not None:
+                        read_fds.append(stdin_fd)
+                    try:
+                        rlist, _, _ = select.select(read_fds, [], [], wait_s)
+                    except InterruptedError:
+                        continue
+
+                    if hc_fd in rlist:
+                        hc_lines = hc_reader.read_lines()
+                    if stdin_reader is not None and stdin_fd is not None and stdin_fd in rlist:
+                        stdin_lines = stdin_reader.read_lines()
+
+                # Process stdin control commands
+                for cmd_line in stdin_lines:
+                    cmd = cmd_line.strip().lower()
+                    if cmd == "refresh":
+                        runtime_cache.mark_app_dirty(force_reprobe=True)
+                        force_emit_pending = True
+                        schedule_flush(0.0)
+
+                # Process ALL hc event lines returned by LineReader (never skip flush check below)
+                for line in hc_lines:
+                    if not line.strip():
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except json.JSONDecodeError:
+                        consecutive_json_errors += 1
+                        if consecutive_json_errors >= 5:
+                            raise RuntimeError("5 consecutive JSON decode errors from hc events")
+                        continue
+                    consecutive_json_errors = 0
+                    if not isinstance(msg, dict):
+                        continue
+
                     method = msg.get("method")
                     params = msg.get("params") or {}
 
@@ -1506,8 +1882,7 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str) -> int:
                                 if item.get("state") == "live":
                                     prev_states[addr] = parse_terminal_status(item)["raw_state"]
                         runtime_cache.invalidate_stream()
-                        dirty_pending = True
-                        next_flush_at = time.monotonic() + 0.08
+                        schedule_flush(0.015)
                     elif method == "event":
                         addr = str(params.get("terminal") or "")
                         etype = str(params.get("type") or "")
@@ -1518,22 +1893,29 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str) -> int:
                             terminals_by_addr[addr] = edata
                             prev_states[addr] = parse_terminal_status(edata)["raw_state"]
                             runtime_cache.mark_app_dirty()
+                            schedule_flush(0.015)
                         elif etype == "removed":
                             terminals_by_addr.pop(addr, None)
                             prev_states.pop(addr, None)
                             runtime_cache.mark_app_dirty()
+                            schedule_flush(0.015)
                         else:
                             cur_t = terminals_by_addr.get(addr)
+                            was_fetched = False
                             if cur_t is None:
                                 fetched = run_json_cmd(["hc", "get", addr, "--json"], timeout=1.2)
                                 if isinstance(fetched, dict) and fetched.get("address"):
                                     cur_t = fetched
                                     terminals_by_addr[addr] = cur_t
                                     runtime_cache.mark_app_dirty()
+                                    was_fetched = True
                             if cur_t is not None and isinstance(edata, dict):
-                                old_st = prev_states.get(addr, parse_terminal_status(cur_t)["raw_state"])
-                                if "labels" in edata or "parent" in edata:
-                                    runtime_cache.mark_app_dirty()
+                                old_raw_osc = get_raw_osc_state(cur_t)
+                                old_pinfo = parse_terminal_status(cur_t)
+                                old_st = prev_states.get(addr, old_pinfo["raw_state"])
+                                old_labels = dict(cur_t.get("labels")) if isinstance(cur_t.get("labels"), dict) else {}
+                                old_parent = cur_t.get("parent")
+
                                 if etype == "status" and "status" not in edata and "state" in edata:
                                     cur_t["status"] = edata
                                     cur_t["status_ms"] = int(time.time() * 1000)
@@ -1541,6 +1923,22 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str) -> int:
                                     cur_t.update(edata)
                                     if etype == "status" and "status_ms" not in edata:
                                         cur_t["status_ms"] = int(time.time() * 1000)
+
+                                new_raw_osc = get_raw_osc_state(cur_t)
+                                if old_raw_osc != "done" and new_raw_osc == "done" and "turn" not in edata:
+                                    cur_labels = cur_t.get("labels") if isinstance(cur_t.get("labels"), dict) else {}
+                                    seen_val = parse_seen_label(cur_labels)
+                                    if seen_val is None:
+                                        seen_val = 0
+                                    cur_t["turn"] = max(int(cur_t.get("turn") or 0), seen_val + 1)
+
+                                new_labels = cur_t.get("labels") if isinstance(cur_t.get("labels"), dict) else {}
+                                labels_changed = ("labels" in edata and new_labels != old_labels) or etype == "labels"
+                                space_tab_changed = any(old_labels.get(k) != new_labels.get(k) for k in SPACE_TAB_LABELS)
+                                parent_changed = "parent" in edata and cur_t.get("parent") != old_parent
+                                if space_tab_changed or parent_changed:
+                                    runtime_cache.mark_app_dirty()
+
                                 if etype == "finished":
                                     cur_t["state"] = "finished"
                                     prev_states.pop(addr, None)
@@ -1548,33 +1946,65 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str) -> int:
                                 elif etype == "restarted":
                                     cur_t["state"] = "live"
                                     runtime_cache.mark_app_dirty()
+
+                                state_kind_changed = old_raw_osc != new_raw_osc
                                 if cur_t.get("state") == "live":
-                                    new_st = parse_terminal_status(cur_t)["raw_state"]
+                                    new_pinfo = parse_terminal_status(cur_t)
+                                    new_st = new_pinfo["raw_state"]
                                     prev_states[addr] = new_st
-                                    if old_st != new_st and ("done" in (old_st, new_st)):
-                                        runtime_cache.mark_app_dirty()
+                                    if (old_pinfo["raw_state"], old_pinfo["kind"]) != (new_st, new_pinfo["kind"]):
+                                        state_kind_changed = True
                                     if etype == "status":
                                         alert_msg = build_transition_alert(addr, old_st, cur_t, args.notify_mode)
                                         if alert_msg is not None:
                                             sys.stdout.write(json.dumps(alert_msg, ensure_ascii=False, separators=(",", ":")) + "\n")
                                             sys.stdout.flush()
-                        dirty_pending = True
-                        if next_flush_at <= time.monotonic():
-                            next_flush_at = time.monotonic() + 0.12
+
+                                is_fast = (
+                                    etype in ("finished", "restarted")
+                                    or was_fetched
+                                    or labels_changed
+                                    or state_kind_changed
+                                )
+                                schedule_flush(0.015 if is_fast else 0.080)
+                            elif was_fetched:
+                                schedule_flush(0.015)
 
                 now = time.monotonic()
+                if runtime_cache.retry_app_at > 0.0 and now >= runtime_cache.retry_app_at:
+                    runtime_cache.retry_app_at = 0.0
+                    runtime_cache.mark_app_dirty()
+                    schedule_flush(0.0)
+
                 if dirty_pending and now >= next_flush_at:
                     dirty_pending = False
+                    do_force = force_emit_pending
+                    force_emit_pending = False
                     last_disk_check = now
-                    emit_if_changed(force=False)
+                    emit_if_changed(force=do_force)
                 elif not dirty_pending and (now - last_disk_check) >= 10.0:
                     # Zero-subprocess stat() check for herdr-app view.json / shared.json / socket changes
                     last_disk_check = now
                     if runtime_cache.sync_disk_files():
                         emit_if_changed(force=False)
 
+                if stdin_reader is not None and stdin_reader.eof:
+                    if force_emit_pending and dirty_pending:
+                        dirty_pending = False
+                        force_emit_pending = False
+                        emit_if_changed(force=True)
+                    stop_requested = True
+                    break
+
+                if hc_reader.eof and not hc_reader.has_complete_line():
+                    raise RuntimeError("hc events stream closed unexpectedly")
+
         except Exception:
             if not stop_requested:
+                if had_good_snapshot and not grace_retry_used:
+                    grace_retry_used = True
+                    sleep_interruptible(1.0)
+                    continue
                 err_payload = {
                     "ok": False,
                     "app_running": False,
@@ -1604,9 +2034,10 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str) -> int:
                     "finished": [],
                     "launch": {"machines": ["local"], "agents": [], "recent_folders": ["~"]},
                 }
+                last_hash = ""
                 sys.stdout.write(json.dumps(err_payload, separators=(",", ":")) + "\n")
                 sys.stdout.flush()
-                time.sleep(backoff)
+                sleep_interruptible(backoff)
                 backoff = min(backoff * 2.0, 10.0)
         finally:
             if proc is not None:
@@ -1616,8 +2047,14 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str) -> int:
                 except Exception:
                     try:
                         proc.kill()
+                        proc.wait(timeout=0.3)
                     except Exception:
                         pass
+                try:
+                    if proc.stdout is not None:
+                        proc.stdout.close()
+                except Exception:
+                    pass
 
     return 0
 
@@ -1626,6 +2063,11 @@ def main() -> int:
     ensure_path()
     parser = argparse.ArgumentParser(description="Dux Herdr Fleet v2.0 collector & event bridge")
     parser.add_argument("--watch", action="store_true", help="Stream live updates from `hc events --json`")
+    parser.add_argument(
+        "--control-stdin",
+        action="store_true",
+        help="Read line-delimited control commands (e.g. refresh) from stdin and exit on EOF",
+    )
     parser.add_argument("--include-empty-spaces", default="0", help="1 to include spaces without active agents")
     parser.add_argument("--include-settled", default="0", help="1 to include settled tabs even when idle/working")
     parser.add_argument(

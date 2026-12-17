@@ -154,9 +154,11 @@ PluginComponent {
     property bool showNewDrawer: false
     property bool showHeadlessSection: false
     property bool showFinishedSection: false
+    property bool lastHerdrFocused: false
 
     Component.onCompleted: {
         Local.HerdrFleetController.registerRoot(root);
+        root.lastHerdrFocused = root.isHerdrWindowFocused();
         Qt.callLater(root.ensureStreamRunning);
     }
     Component.onDestruction: {
@@ -183,12 +185,32 @@ PluginComponent {
                 "python3",
                 root.collectorScript,
                 "--watch",
+                "--control-stdin",
                 "--notify-mode", root.notificationMode,
                 "--include-empty-spaces", root.includeEmptySpaces ? "1" : "0",
                 "--include-settled", root.includeSettledTabs ? "1" : "0"
             ];
             watchProc.running = true;
         }
+    }
+
+    function sendStreamCommand(cmd) {
+        if (!cmd)
+            return false;
+        if (root.isPrimaryInstance) {
+            if (!watchProc.running)
+                return false;
+            try {
+                watchProc.write(cmd + "\n");
+                return true;
+            } catch (e) {
+                return false;
+            }
+        }
+        var roots = Local.HerdrFleetController.liveRoots || [];
+        if (roots.length > 0 && roots[0] && roots[0] !== root && typeof roots[0].sendStreamCommand === "function")
+            return roots[0].sendStreamCommand(cmd);
+        return false;
     }
 
     function restartStream() {
@@ -221,6 +243,8 @@ PluginComponent {
                 }
                 return;
             }
+            refreshTimeoutTimer.stop();
+            sharedRefreshing.set(false);
             sharedFleet.set(parsed);
             if (root.autoCollapseIdle && !root.autoCollapsedIdleApplied) {
                 var t = parsed.totals || {};
@@ -240,9 +264,17 @@ PluginComponent {
             return;
         if (root.isPrimaryInstance)
             root.ensureStreamRunning();
+        if (root.sendStreamCommand("refresh")) {
+            sharedRefreshing.set(true);
+            refreshTimeoutTimer.restart();
+            if (root.expandedAddr)
+                root.readTerminalPreview(root.expandedAddr);
+            return;
+        }
         if (oneShotProc.running)
             return;
         sharedRefreshing.set(true);
+        refreshTimeoutTimer.restart();
         oneShotProc.command = [
             "python3",
             root.collectorScript,
@@ -257,6 +289,7 @@ PluginComponent {
     Process {
         id: watchProc
         running: false
+        stdinEnabled: true
 
         stdout: SplitParser {
             onRead: line => root.applyFleetPayload(line)
@@ -278,12 +311,17 @@ PluginComponent {
 
         stdout: StdioCollector {
             onStreamFinished: {
+                refreshTimeoutTimer.stop();
                 sharedRefreshing.set(false);
-                root.applyFleetPayload(text);
+                if (!sharedStreamLive.value)
+                    root.applyFleetPayload(text);
             }
         }
 
-        onExited: sharedRefreshing.set(false)
+        onExited: {
+            refreshTimeoutTimer.stop();
+            sharedRefreshing.set(false);
+        }
     }
 
     Process {
@@ -351,10 +389,43 @@ PluginComponent {
     }
 
     Timer {
+        id: refreshTimeoutTimer
+        interval: 1500
+        repeat: false
+        onTriggered: sharedRefreshing.set(false)
+    }
+
+    Timer {
         id: delayedRefreshTimer
-        interval: 260
+        interval: 180
         repeat: false
         onTriggered: root.refreshNow()
+    }
+
+    Timer {
+        id: followUpRefreshTimer
+        interval: 900
+        repeat: false
+        onTriggered: root.sendStreamCommand("refresh")
+    }
+
+    Timer {
+        id: focusSyncTimer
+        interval: 60
+        repeat: false
+        onTriggered: root.sendStreamCommand("refresh")
+    }
+
+    Connections {
+        target: ToplevelManager
+        enabled: root.isPrimaryInstance
+        function onActiveToplevelChanged() {
+            var nowFocused = root.isHerdrWindowFocused();
+            if (nowFocused !== root.lastHerdrFocused) {
+                root.lastHerdrFocused = nowFocused;
+                focusSyncTimer.restart();
+            }
+        }
     }
 
     Timer {
@@ -946,6 +1017,8 @@ PluginComponent {
             agent.space_id || "",
             agent.tab_id || ""
         ]);
+        delayedRefreshTimer.restart();
+        followUpRefreshTimer.restart();
     }
 
     function focusSubAgent(subItem) {
@@ -958,6 +1031,8 @@ PluginComponent {
         } else {
             Quickshell.execDetached(["python3", root.focusScript, "peek", subItem.address || ""]);
         }
+        delayedRefreshTimer.restart();
+        followUpRefreshTimer.restart();
     }
 
     function peekTerminal(addr) {
@@ -974,6 +1049,8 @@ PluginComponent {
         root.closePopoutImmediately();
         root.requestHerdrWindowActivation();
         Quickshell.execDetached(["python3", root.focusScript, "keep-pane", addr, "tab"]);
+        delayedRefreshTimer.restart();
+        followUpRefreshTimer.restart();
     }
 
     function focusSpaceGroup(group) {
@@ -991,6 +1068,8 @@ PluginComponent {
             group.machine_id || "local",
             firstAddr
         ]);
+        delayedRefreshTimer.restart();
+        followUpRefreshTimer.restart();
     }
 
     function focusHerdrWindow() {
@@ -1076,6 +1155,8 @@ PluginComponent {
         root.closePopoutImmediately();
         root.requestHerdrWindowActivation();
         Quickshell.execDetached(["python3", root.focusScript, "focus-urgent"]);
+        delayedRefreshTimer.restart();
+        followUpRefreshTimer.restart();
         return "HERDR_FOCUSING_URGENT";
     }
 
