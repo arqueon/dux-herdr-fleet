@@ -259,12 +259,13 @@ PluginComponent {
         } catch (e) {}
     }
 
-    function refreshNow() {
+    function refreshNow(fullResync) {
         if (!root.pluginId || !root.pluginDir)
             return;
         if (root.isPrimaryInstance)
             root.ensureStreamRunning();
-        if (root.sendStreamCommand("refresh")) {
+        var cmd = (fullResync === undefined || fullResync) ? "resync" : "refresh";
+        if (root.sendStreamCommand(cmd)) {
             sharedRefreshing.set(true);
             refreshTimeoutTimer.restart();
             if (root.expandedAddr)
@@ -399,7 +400,7 @@ PluginComponent {
         id: delayedRefreshTimer
         interval: 180
         repeat: false
-        onTriggered: root.refreshNow()
+        onTriggered: root.refreshNow(false)
     }
 
     Timer {

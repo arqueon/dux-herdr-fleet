@@ -1658,6 +1658,107 @@ def build_transition_alert(
 SPACE_TAB_LABELS = ("herdr.space", "herdr.tab", "where")
 
 
+def apply_terminal_event(cur_t: dict[str, Any], etype: str, edata: Any) -> None:
+    """Apply an `hc events` notification payload to an in-memory Terminal dict.
+
+    Never blind-merge `edata` via `cur_t.update(edata)`: events such as `turn`
+    (`{"state": "done", "turn": N}`) and `foreground` (`{"name": ..., "argv": ...,
+    "pid": ...}`) reuse field names that carry different meanings on a top-level
+    `Terminal` object (`Terminal.state` is strictly `"live"` or `"finished"`).
+    """
+    if etype == "turn":
+        if isinstance(edata, dict) and "turn" in edata:
+            cur_t["turn"] = edata["turn"]
+        elif isinstance(edata, int):
+            cur_t["turn"] = edata
+        return
+
+    if etype == "foreground":
+        if edata is None:
+            cur_t["foreground"] = None
+        elif isinstance(edata, dict):
+            if "foreground" in edata and set(edata.keys()) <= {"foreground", "cwd"}:
+                cur_t["foreground"] = edata.get("foreground")
+            else:
+                cur_t["foreground"] = edata
+            if isinstance(edata.get("cwd"), str) and edata["cwd"]:
+                cur_t["cwd"] = edata["cwd"]
+        return
+
+    if etype == "status":
+        now_ms = int(time.time() * 1000)
+        if edata is None:
+            cur_t["status"] = None
+            cur_t["status_ms"] = now_ms
+        elif isinstance(edata, dict):
+            if "status" in edata:
+                cur_t["status"] = edata["status"]
+            elif "state" in edata:
+                cur_t["status"] = edata
+            cur_t["status_ms"] = edata.get("status_ms") or now_ms
+            if "reported" in edata:
+                cur_t["reported"] = edata["reported"]
+        return
+
+    if etype == "labels":
+        if isinstance(edata, dict):
+            if isinstance(edata.get("labels"), dict):
+                cur_t["labels"] = edata["labels"]
+            else:
+                cur_t["labels"] = edata
+        return
+
+    if etype == "title":
+        if isinstance(edata, dict) and "title" in edata:
+            cur_t["title"] = edata["title"]
+        elif isinstance(edata, str):
+            cur_t["title"] = edata
+        return
+
+    if etype == "keep":
+        if isinstance(edata, dict) and "keep" in edata:
+            cur_t["keep"] = bool(edata["keep"])
+        elif isinstance(edata, bool):
+            cur_t["keep"] = edata
+        return
+
+    if etype == "finished":
+        cur_t["state"] = "finished"
+        cur_t["foreground"] = None
+        if isinstance(edata, dict):
+            for k in ("exit_code", "finished_ms", "reason", "signal"):
+                if k in edata:
+                    cur_t[k] = edata[k]
+        return
+
+    if etype == "lost":
+        if isinstance(edata, dict):
+            for k in ("reason", "signal"):
+                if k in edata:
+                    cur_t[k] = edata[k]
+        return
+
+    if etype == "restarted":
+        cur_t["state"] = "live"
+        if isinstance(edata, dict):
+            for k in (
+                "argv", "cols", "cwd", "die_with_parent", "exit_code", "finished_ms",
+                "first_message", "foreground", "identity", "keep", "labels", "name",
+                "notify", "parent", "pid", "reason", "reported", "rm", "rows",
+                "screen", "signal", "status", "status_ms", "template", "title", "turn",
+            ):
+                if k in edata:
+                    cur_t[k] = edata[k]
+        return
+
+    if isinstance(edata, dict):
+        for k, v in edata.items():
+            if k != "state":
+                cur_t[k] = v
+            elif v in ("live", "finished"):
+                cur_t["state"] = v
+
+
 def watch_loop(args: argparse.Namespace, home: str, tracker_path: str) -> int:
     stop_requested = False
 
@@ -1849,6 +1950,19 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str) -> int:
                         runtime_cache.mark_app_dirty(force_reprobe=True)
                         force_emit_pending = True
                         schedule_flush(0.0)
+                    elif cmd == "resync":
+                        fresh_terms = fetch_events_snapshot(timeout=2.5)
+                        if fresh_terms is not None:
+                            terminals_by_addr.clear()
+                            prev_states.clear()
+                            for f_addr, f_item in fresh_terms.items():
+                                terminals_by_addr[f_addr] = f_item
+                                if f_item.get("state") == "live":
+                                    prev_states[f_addr] = parse_terminal_status(f_item)["raw_state"]
+                        runtime_cache.invalidate_stream()
+                        runtime_cache.mark_app_dirty(force_reprobe=True)
+                        force_emit_pending = True
+                        schedule_flush(0.0)
 
                 # Process ALL hc event lines returned by LineReader (never skip flush check below)
                 for line in hc_lines:
@@ -1909,23 +2023,19 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str) -> int:
                                     terminals_by_addr[addr] = cur_t
                                     runtime_cache.mark_app_dirty()
                                     was_fetched = True
-                            if cur_t is not None and isinstance(edata, dict):
+                            if cur_t is not None:
                                 old_raw_osc = get_raw_osc_state(cur_t)
                                 old_pinfo = parse_terminal_status(cur_t)
                                 old_st = prev_states.get(addr, old_pinfo["raw_state"])
                                 old_labels = dict(cur_t.get("labels")) if isinstance(cur_t.get("labels"), dict) else {}
                                 old_parent = cur_t.get("parent")
+                                old_turn = int(cur_t.get("turn") or 0)
 
-                                if etype == "status" and "status" not in edata and "state" in edata:
-                                    cur_t["status"] = edata
-                                    cur_t["status_ms"] = int(time.time() * 1000)
-                                else:
-                                    cur_t.update(edata)
-                                    if etype == "status" and "status_ms" not in edata:
-                                        cur_t["status_ms"] = int(time.time() * 1000)
+                                apply_terminal_event(cur_t, etype, edata)
 
                                 new_raw_osc = get_raw_osc_state(cur_t)
-                                if old_raw_osc != "done" and new_raw_osc == "done" and "turn" not in edata:
+                                has_explicit_turn = etype == "turn" or (isinstance(edata, dict) and "turn" in edata)
+                                if old_raw_osc != "done" and new_raw_osc == "done" and not has_explicit_turn:
                                     cur_labels = cur_t.get("labels") if isinstance(cur_t.get("labels"), dict) else {}
                                     seen_val = parse_seen_label(cur_labels)
                                     if seen_val is None:
@@ -1933,21 +2043,20 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str) -> int:
                                     cur_t["turn"] = max(int(cur_t.get("turn") or 0), seen_val + 1)
 
                                 new_labels = cur_t.get("labels") if isinstance(cur_t.get("labels"), dict) else {}
-                                labels_changed = ("labels" in edata and new_labels != old_labels) or etype == "labels"
+                                labels_changed = new_labels != old_labels or etype == "labels"
                                 space_tab_changed = any(old_labels.get(k) != new_labels.get(k) for k in SPACE_TAB_LABELS)
-                                parent_changed = "parent" in edata and cur_t.get("parent") != old_parent
+                                parent_changed = cur_t.get("parent") != old_parent
                                 if space_tab_changed or parent_changed:
                                     runtime_cache.mark_app_dirty()
 
                                 if etype == "finished":
-                                    cur_t["state"] = "finished"
                                     prev_states.pop(addr, None)
                                     runtime_cache.mark_app_dirty()
                                 elif etype == "restarted":
-                                    cur_t["state"] = "live"
                                     runtime_cache.mark_app_dirty()
 
-                                state_kind_changed = old_raw_osc != new_raw_osc
+                                turn_changed = int(cur_t.get("turn") or 0) != old_turn
+                                state_kind_changed = old_raw_osc != new_raw_osc or turn_changed
                                 if cur_t.get("state") == "live":
                                     new_pinfo = parse_terminal_status(cur_t)
                                     new_st = new_pinfo["raw_state"]
@@ -1961,7 +2070,7 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str) -> int:
                                             sys.stdout.flush()
 
                                 is_fast = (
-                                    etype in ("finished", "restarted")
+                                    etype in ("finished", "restarted", "turn")
                                     or was_fetched
                                     or labels_changed
                                     or state_kind_changed
