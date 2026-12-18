@@ -783,6 +783,7 @@ def parse_terminal_status(
         "program_raw": raw_prog or "shell",
         "program_key": prog_low or "shell",
         "agent_short": short_agent,
+        "has_osc_status": has_osc_status,
         "is_agent": has_osc_status or is_known_agent,
         "is_plain_shell": is_plain_shell,
     }
@@ -1091,7 +1092,8 @@ def build_fleet_payload(
             seen_done=seen_done,
         )
         parsed_by_addr[addr] = pinfo
-        if pl is not None and pinfo["is_agent"]:
+        is_listed_agent = pinfo["has_osc_status"] if app_running else pinfo["is_agent"]
+        if pl is not None and is_listed_agent:
             # Filter settled tabs unless they need attention (blocked/done) or include_settled is True
             if pl["tab_settled"] and not include_settled and pinfo["section_status"] not in ("blocked", "done"):
                 continue

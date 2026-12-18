@@ -13,6 +13,12 @@ PluginComponent {
     id: root
     property var popoutService: null
 
+    readonly property int barLabelSize: {
+        var sz = Theme.barTextSize(barThickness, barConfig ? barConfig.fontScale : undefined, barConfig ? barConfig.maximizeWidgetText : undefined);
+        return (sz && sz > 0) ? sz : Theme.fontSizeSmall;
+    }
+    readonly property int barDotSize: Math.max(Theme.spacingXS + Theme.outlineWidth, Math.round(barLabelSize * 0.52))
+
     readonly property string rawPillMode: pluginData.pillDisplayMode || "byState"
     readonly property string pillDisplayMode: {
         if (rawPillMode === "breakdown")
@@ -764,6 +770,33 @@ PluginComponent {
         }
     }
 
+    function pillChipBg(st) {
+        switch (st) {
+        case "blocked":
+        case "error":
+            return Theme.withAlpha(Theme.error, 0.22);
+        case "done":
+        case "working":
+            return Theme.withAlpha(Theme.surfaceContainerHighest, 0.84);
+        default:
+            return Theme.withAlpha(Theme.surfaceContainerHigh, 0.74);
+        }
+    }
+
+    function pillChipBorder(st) {
+        switch (st) {
+        case "blocked":
+        case "error":
+            return Theme.withAlpha(Theme.error, 0.48);
+        case "done":
+            return Theme.withAlpha(Theme.success, 0.45);
+        case "working":
+            return Theme.withAlpha(Theme.primary, 0.42);
+        default:
+            return Theme.withAlpha(Theme.outline, 0.28);
+        }
+    }
+
     function statusIcon(st) {
         switch (st) {
         case "blocked":
@@ -1188,40 +1221,51 @@ PluginComponent {
                 }
 
                 Row {
-                    spacing: Theme.spacingXS
+                    spacing: Theme.spacingXXS
                     anchors.verticalCenter: parent.verticalCenter
                     visible: root.pillStateItems.length > 0
 
                     Repeater {
                         model: root.pillStateItems
 
-                        delegate: Row {
-                            id: pillSeg
+                        delegate: Rectangle {
+                            id: hPillChip
                             required property var modelData
-                            spacing: Theme.spacingXXS
                             anchors.verticalCenter: parent.verticalCenter
+                            radius: Theme.cornerRadiusFull
+                            color: root.pillChipBg(hPillChip.modelData.status)
+                            border.width: Theme.outlineWidth
+                            border.color: root.pillChipBorder(hPillChip.modelData.status)
+                            implicitWidth: Math.max(implicitHeight, hSegRow.implicitWidth + Theme.spacingXS * 2)
+                            implicitHeight: Math.max(hCountText.implicitHeight, root.barDotSize) + Theme.spacingXXS * 2
 
-                            Rectangle {
-                                visible: !!pillSeg.modelData.showDot
-                                width: Math.max(Theme.spacingXS, Math.round(root.textSize * 0.48))
-                                height: width
-                                radius: Theme.cornerRadiusFull
-                                anchors.verticalCenter: parent.verticalCenter
-                                color: pillSeg.modelData.ring ? "transparent" : root.statusColor(pillSeg.modelData.status)
-                                border.width: pillSeg.modelData.ring ? Theme.outlineWidth : 0
-                                border.color: root.statusColor(pillSeg.modelData.status)
-                            }
+                            Row {
+                                id: hSegRow
+                                anchors.centerIn: parent
+                                spacing: Theme.spacingXXS
 
-                            StyledText {
-                                text: pillSeg.modelData.count.toString()
-                                color: pillSeg.modelData.status === "idle"
-                                    ? Theme.surfaceVariantText
-                                    : root.statusColor(pillSeg.modelData.status)
-                                font.pixelSize: root.textSize
-                                font.weight: (pillSeg.modelData.status === "blocked" || pillSeg.modelData.status === "done")
-                                    ? Font.Bold
-                                    : Font.Normal
-                                anchors.verticalCenter: parent.verticalCenter
+                                Rectangle {
+                                    visible: !!hPillChip.modelData.showDot
+                                    width: root.barDotSize
+                                    height: width
+                                    radius: Theme.cornerRadiusFull
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    color: hPillChip.modelData.ring ? "transparent" : root.statusColor(hPillChip.modelData.status)
+                                    border.width: hPillChip.modelData.ring ? Math.max(Theme.outlineWidth, Math.round(root.barDotSize * 0.25)) : 0
+                                    border.color: root.statusColor(hPillChip.modelData.status)
+                                }
+
+                                StyledText {
+                                    id: hCountText
+                                    text: hPillChip.modelData.count > 99 ? "99+" : hPillChip.modelData.count.toString()
+                                    color: hPillChip.modelData.status === "idle"
+                                        ? Theme.surfaceText
+                                        : root.statusColor(hPillChip.modelData.status)
+                                    opacity: hPillChip.modelData.status === "idle" ? 0.86 : 1.0
+                                    font.pixelSize: root.barLabelSize
+                                    font.weight: hPillChip.modelData.status === "idle" ? Font.DemiBold : Font.Bold
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
                             }
                         }
                     }
@@ -1240,7 +1284,7 @@ PluginComponent {
         }
     }
 
-    // ── Vertical Bar Pill (Herdr Ram SVG + Stacked Per-State Counters) ──
+    // ── Vertical Bar Pill (Herdr Ram SVG + Stacked Per-State Capsules) ──
     verticalBarPill: Component {
         Item {
             implicitWidth: vCol.implicitWidth
@@ -1260,17 +1304,45 @@ PluginComponent {
                 Repeater {
                     model: root.pillStateItems
 
-                    delegate: StyledText {
+                    delegate: Rectangle {
+                        id: vPillChip
                         required property var modelData
-                        text: modelData.count.toString()
-                        color: modelData.status === "idle"
-                            ? Theme.surfaceVariantText
-                            : root.statusColor(modelData.status)
-                        font.pixelSize: root.textSize
-                        font.weight: (modelData.status === "blocked" || modelData.status === "done")
-                            ? Font.Bold
-                            : Font.Normal
                         anchors.horizontalCenter: parent.horizontalCenter
+                        radius: Theme.cornerRadiusFull
+                        color: root.pillChipBg(vPillChip.modelData.status)
+                        border.width: Theme.outlineWidth
+                        border.color: root.pillChipBorder(vPillChip.modelData.status)
+                        implicitWidth: Math.max(implicitHeight, vSegRow.implicitWidth + Theme.spacingXS * 2)
+                        implicitHeight: Math.max(vCountText.implicitHeight, root.barDotSize) + Theme.spacingXXS
+
+                        Row {
+                            id: vSegRow
+                            anchors.centerIn: parent
+                            spacing: Theme.spacingXXS
+
+                            Rectangle {
+                                visible: !!vPillChip.modelData.showDot
+                                width: root.barDotSize
+                                height: width
+                                radius: Theme.cornerRadiusFull
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: vPillChip.modelData.ring ? "transparent" : root.statusColor(vPillChip.modelData.status)
+                                border.width: vPillChip.modelData.ring ? Math.max(Theme.outlineWidth, Math.round(root.barDotSize * 0.25)) : 0
+                                border.color: root.statusColor(vPillChip.modelData.status)
+                            }
+
+                            StyledText {
+                                id: vCountText
+                                text: vPillChip.modelData.count > 99 ? "99+" : vPillChip.modelData.count.toString()
+                                color: vPillChip.modelData.status === "idle"
+                                    ? Theme.surfaceText
+                                    : root.statusColor(vPillChip.modelData.status)
+                                opacity: vPillChip.modelData.status === "idle" ? 0.86 : 1.0
+                                font.pixelSize: Math.max(Theme.fontSizeSmall - 2, root.barLabelSize - 1)
+                                font.weight: vPillChip.modelData.status === "idle" ? Font.DemiBold : Font.Bold
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                        }
                     }
                 }
             }
