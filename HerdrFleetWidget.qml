@@ -17,7 +17,22 @@ PluginComponent {
         var sz = Theme.barTextSize(barThickness, barConfig ? barConfig.fontScale : undefined, barConfig ? barConfig.maximizeWidgetText : undefined);
         return (sz && sz > 0) ? sz : Theme.fontSizeSmall;
     }
-    readonly property int barDotSize: Math.max(Theme.spacingXS + Theme.outlineWidth, Math.round(barLabelSize * 0.52))
+    readonly property color barThemeSurface: {
+        if (typeof SettingsData !== "undefined" && typeof SettingsData.barSurfaceColor === "function")
+            return SettingsData.barSurfaceColor(root.barConfig);
+        return Theme.widgetBaseBackgroundColor;
+    }
+    readonly property real barThemeAlpha: {
+        var wAlpha = (typeof SettingsData !== "undefined" && typeof SettingsData.barWidgetTransparency === "function")
+            ? SettingsData.barWidgetTransparency(root.barConfig)
+            : (root.barConfig?.widgetTransparency ?? 0);
+        var bAlpha = (typeof SettingsData !== "undefined" && typeof SettingsData.barTransparency === "function")
+            ? SettingsData.barTransparency(root.barConfig)
+            : (root.barConfig?.transparency ?? 0.35);
+        if (wAlpha > 0.15 && !(root.barConfig?.noBackground ?? false))
+            return Math.max(0.16, Math.min(0.34, wAlpha * 0.38));
+        return Math.max(0.24, Math.min(0.44, bAlpha + 0.12));
+    }
 
     readonly property string rawPillMode: pluginData.pillDisplayMode || "byState"
     readonly property string pillDisplayMode: {
@@ -770,30 +785,41 @@ PluginComponent {
         }
     }
 
-    function pillChipBg(st) {
+    function pillTextColor(st) {
         switch (st) {
         case "blocked":
         case "error":
-            return Theme.withAlpha(Theme.error, 0.22);
+            return Theme.error;
         case "done":
+            return Theme.isLightMode ? Theme.success : Theme.blend(Theme.success, Theme.surfaceText, 0.24);
         case "working":
-            return Theme.withAlpha(Theme.surfaceContainerHighest, 0.84);
+            return Theme.primary;
+        case "idle":
+            return Theme.widgetTextColor;
         default:
-            return Theme.withAlpha(Theme.surfaceContainerHigh, 0.74);
+            return Theme.surfaceText;
         }
+    }
+
+    function pillChipBg(st) {
+        var tintColor = root.statusColor(st);
+        var tintRatio = (st === "blocked" || st === "error") ? 0.24 : (st === "idle" ? 0.04 : Theme.tonalTintAlpha);
+        var base = Theme.blend(root.barThemeSurface, tintColor, tintRatio);
+        var alpha = (st === "blocked" || st === "error") ? Math.min(0.56, root.barThemeAlpha + 0.10) : root.barThemeAlpha;
+        return Theme.withAlpha(base, alpha);
     }
 
     function pillChipBorder(st) {
         switch (st) {
         case "blocked":
         case "error":
-            return Theme.withAlpha(Theme.error, 0.48);
+            return Theme.withAlpha(Theme.error, 0.38);
         case "done":
-            return Theme.withAlpha(Theme.success, 0.45);
+            return Theme.withAlpha(root.pillTextColor("done"), 0.30);
         case "working":
-            return Theme.withAlpha(Theme.primary, 0.42);
+            return Theme.withAlpha(Theme.primary, 0.28);
         default:
-            return Theme.withAlpha(Theme.outline, 0.28);
+            return Theme.withAlpha(Theme.outline, 0.18);
         }
     }
 
@@ -888,18 +914,18 @@ PluginComponent {
             if (total <= 0)
                 return [];
             var topSt = blocked > 0 ? "blocked" : (working > 0 ? "working" : (done > 0 ? "done" : "idle"));
-            return [{ status: topSt, count: total, ring: topSt === "idle", showDot: false }];
+            return [{ status: topSt, count: total }];
         }
 
         var items = [];
         if (blocked > 0)
-            items.push({ status: "blocked", count: blocked, ring: false, showDot: true });
+            items.push({ status: "blocked", count: blocked });
         if (done > 0)
-            items.push({ status: "done", count: done, ring: false, showDot: true });
+            items.push({ status: "done", count: done });
         if (working > 0)
-            items.push({ status: "working", count: working, ring: false, showDot: true });
+            items.push({ status: "working", count: working });
         if (pillDisplayMode === "byState" && idle > 0)
-            items.push({ status: "idle", count: idle, ring: true, showDot: true });
+            items.push({ status: "idle", count: idle });
         return items;
     }
 
@@ -1203,7 +1229,7 @@ PluginComponent {
     popoutWidth: Theme.smallBreakpoint
     popoutHeight: Theme.dialogMaxWidth
 
-    // ── Horizontal Bar Pill (Herdr Ram SVG + Per-State Counters) ──
+    // ── Horizontal Bar Pill (Herdr Ram SVG + Bar-Themed Per-State Capsules) ──
     horizontalBarPill: Component {
         Item {
             implicitWidth: hRow.implicitWidth
@@ -1236,36 +1262,17 @@ PluginComponent {
                             color: root.pillChipBg(hPillChip.modelData.status)
                             border.width: Theme.outlineWidth
                             border.color: root.pillChipBorder(hPillChip.modelData.status)
-                            implicitWidth: Math.max(implicitHeight, hSegRow.implicitWidth + Theme.spacingXS * 2)
-                            implicitHeight: Math.max(hCountText.implicitHeight, root.barDotSize) + Theme.spacingXXS * 2
+                            implicitWidth: Math.max(implicitHeight, hCountText.implicitWidth + Theme.spacingXS * 2)
+                            implicitHeight: hCountText.implicitHeight + Theme.spacingXXS * 2
 
-                            Row {
-                                id: hSegRow
+                            StyledText {
+                                id: hCountText
                                 anchors.centerIn: parent
-                                spacing: Theme.spacingXXS
-
-                                Rectangle {
-                                    visible: !!hPillChip.modelData.showDot
-                                    width: root.barDotSize
-                                    height: width
-                                    radius: Theme.cornerRadiusFull
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    color: hPillChip.modelData.ring ? "transparent" : root.statusColor(hPillChip.modelData.status)
-                                    border.width: hPillChip.modelData.ring ? Math.max(Theme.outlineWidth, Math.round(root.barDotSize * 0.25)) : 0
-                                    border.color: root.statusColor(hPillChip.modelData.status)
-                                }
-
-                                StyledText {
-                                    id: hCountText
-                                    text: hPillChip.modelData.count > 99 ? "99+" : hPillChip.modelData.count.toString()
-                                    color: hPillChip.modelData.status === "idle"
-                                        ? Theme.surfaceText
-                                        : root.statusColor(hPillChip.modelData.status)
-                                    opacity: hPillChip.modelData.status === "idle" ? 0.86 : 1.0
-                                    font.pixelSize: root.barLabelSize
-                                    font.weight: hPillChip.modelData.status === "idle" ? Font.DemiBold : Font.Bold
-                                    anchors.verticalCenter: parent.verticalCenter
-                                }
+                                text: hPillChip.modelData.count > 99 ? "99+" : hPillChip.modelData.count.toString()
+                                color: root.pillTextColor(hPillChip.modelData.status)
+                                opacity: hPillChip.modelData.status === "idle" ? 0.80 : 1.0
+                                font.pixelSize: root.barLabelSize
+                                font.weight: hPillChip.modelData.status === "idle" ? Font.DemiBold : Font.Bold
                             }
                         }
                     }
@@ -1284,7 +1291,7 @@ PluginComponent {
         }
     }
 
-    // ── Vertical Bar Pill (Herdr Ram SVG + Stacked Per-State Capsules) ──
+    // ── Vertical Bar Pill (Herdr Ram SVG + Stacked Bar-Themed Per-State Capsules) ──
     verticalBarPill: Component {
         Item {
             implicitWidth: vCol.implicitWidth
@@ -1312,36 +1319,17 @@ PluginComponent {
                         color: root.pillChipBg(vPillChip.modelData.status)
                         border.width: Theme.outlineWidth
                         border.color: root.pillChipBorder(vPillChip.modelData.status)
-                        implicitWidth: Math.max(implicitHeight, vSegRow.implicitWidth + Theme.spacingXS * 2)
-                        implicitHeight: Math.max(vCountText.implicitHeight, root.barDotSize) + Theme.spacingXXS
+                        implicitWidth: Math.max(implicitHeight, vCountText.implicitWidth + Theme.spacingXS * 2)
+                        implicitHeight: vCountText.implicitHeight + Theme.spacingXXS
 
-                        Row {
-                            id: vSegRow
+                        StyledText {
+                            id: vCountText
                             anchors.centerIn: parent
-                            spacing: Theme.spacingXXS
-
-                            Rectangle {
-                                visible: !!vPillChip.modelData.showDot
-                                width: root.barDotSize
-                                height: width
-                                radius: Theme.cornerRadiusFull
-                                anchors.verticalCenter: parent.verticalCenter
-                                color: vPillChip.modelData.ring ? "transparent" : root.statusColor(vPillChip.modelData.status)
-                                border.width: vPillChip.modelData.ring ? Math.max(Theme.outlineWidth, Math.round(root.barDotSize * 0.25)) : 0
-                                border.color: root.statusColor(vPillChip.modelData.status)
-                            }
-
-                            StyledText {
-                                id: vCountText
-                                text: vPillChip.modelData.count > 99 ? "99+" : vPillChip.modelData.count.toString()
-                                color: vPillChip.modelData.status === "idle"
-                                    ? Theme.surfaceText
-                                    : root.statusColor(vPillChip.modelData.status)
-                                opacity: vPillChip.modelData.status === "idle" ? 0.86 : 1.0
-                                font.pixelSize: Math.max(Theme.fontSizeSmall - 2, root.barLabelSize - 1)
-                                font.weight: vPillChip.modelData.status === "idle" ? Font.DemiBold : Font.Bold
-                                anchors.verticalCenter: parent.verticalCenter
-                            }
+                            text: vPillChip.modelData.count > 99 ? "99+" : vPillChip.modelData.count.toString()
+                            color: root.pillTextColor(vPillChip.modelData.status)
+                            opacity: vPillChip.modelData.status === "idle" ? 0.80 : 1.0
+                            font.pixelSize: root.barLabelSize
+                            font.weight: vPillChip.modelData.status === "idle" ? Font.DemiBold : Font.Bold
                         }
                     }
                 }

@@ -2191,17 +2191,6 @@ def main() -> int:
     args.include_empty = str(args.include_empty_spaces).lower() in ("1", "true", "yes", "on")
     args.include_settled = str(args.include_settled).lower() in ("1", "true", "yes", "on")
 
-    demo_file = os.environ.get("DUX_HERDR_FLEET_DEMO_JSON", "").strip()
-    if demo_file and os.path.isfile(demo_file):
-        with open(demo_file, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        sys.stdout.write(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n")
-        sys.stdout.flush()
-        if args.watch:
-            while True:
-                time.sleep(60)
-        return 0
-
     home = os.environ.get("HOME") or os.path.expanduser("~")
     state_dir = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state"), "dux-herdr-fleet")
     tracker_path = os.path.join(state_dir, "state-tracker.json")
