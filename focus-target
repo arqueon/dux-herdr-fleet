@@ -392,6 +392,9 @@ def cmd_spawn(mode: str, machine: str, argv_json: str, folder: str, name: str, t
 
     clean_name = (name or "").strip()
     clean_task = (task or "").strip()
+    if not argv and clean_task and not clean_name:
+        clean_name = clean_task
+        clean_task = ""
 
     if mode == "bg":
         cmd = ["hc", "run", "--bg", "--no-parent", "--json"]

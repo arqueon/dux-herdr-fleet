@@ -1542,41 +1542,53 @@ def build_fleet_payload(
     }
 
     # 10. Quick-launch metadata (`+ New` drawer)
-    agent_presets: list[dict[str, Any]] = []
-    seen_preset_keys: set[str] = set()
+    def build_presets(raw_list: Any, local_fallback: bool = False) -> list[dict[str, Any]]:
+        presets: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        seen_argvs: set[tuple[str, ...]] = set()
+        if isinstance(raw_list, list):
+            for item in raw_list:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("installed") is False:
+                    continue
+                k = str(item.get("key") or "").strip()
+                nm = str(item.get("name") or k).strip()
+                raw_argv = item.get("run") if isinstance(item.get("run"), list) else item.get("argv")
+                argv = [str(x) for x in raw_argv] if isinstance(raw_argv, list) else ([k] if k else [])
+                argv_key = tuple(argv)
+                if k and k not in seen_keys and (not argv_key or argv_key not in seen_argvs):
+                    seen_keys.add(k)
+                    if argv_key:
+                        seen_argvs.add(argv_key)
+                    presets.append({"key": k, "label": nm, "argv": argv})
+
+        if not presets and local_fallback:
+            for k, lbl, argv in [
+                ("claude", "Claude Code", ["claude"]),
+                ("codex", "Codex", ["codex"]),
+                ("agy", "Antigravity", ["agy"]),
+                ("gemini", "Gemini", ["gemini"]),
+                ("opencode", "OpenCode", ["opencode"]),
+                ("hermes", "Hermes", ["hermes"]),
+            ]:
+                if shutil.which(argv[0]) and k not in seen_keys:
+                    seen_keys.add(k)
+                    presets.append({"key": k, "label": lbl, "argv": argv})
+
+        if "shell" not in seen_keys:
+            presets.append({"key": "shell", "label": "Shell", "argv": []})
+        return presets
+
     nm_agents = shared_json.get("new-menu.agents") if isinstance(shared_json.get("new-menu.agents"), dict) else {}
-    local_detected = nm_agents.get("") if isinstance(nm_agents.get(""), list) else []
-    for item in local_detected:
-        if not isinstance(item, dict):
+    agent_presets = build_presets(nm_agents.get(""), local_fallback=True)
+    reachable_machines = [m["id"] for m in machines_out if m["reachable"]]
+    agents_by_machine: dict[str, list[dict[str, Any]]] = {"local": agent_presets}
+    for m_id in reachable_machines:
+        if m_id == "local":
             continue
-        k = str(item.get("key") or "").strip()
-        nm = str(item.get("name") or k).strip()
-        argv = item.get("argv") if isinstance(item.get("argv"), list) else ([k] if k else [])
-        if k and k not in seen_preset_keys:
-            seen_preset_keys.add(k)
-            agent_presets.append({"key": k, "label": nm, "argv": [str(x) for x in argv]})
-
-    for k, lbl, argv in [
-        ("claude", "Claude Code", ["claude"]),
-        ("agy", "Antigravity", ["agy"]),
-        ("codex", "Codex", ["codex"]),
-        ("hermes", "Hermes", ["hermes"]),
-        ("shell", "Shell", []),
-    ]:
-        if k not in seen_preset_keys:
-            seen_preset_keys.add(k)
-            agent_presets.append({"key": k, "label": lbl, "argv": argv})
-
-    recent_folders: list[str] = []
-    for rec in (view_json.get("recent") or []):
-        if isinstance(rec, dict) and rec.get("folder"):
-            short_f = shorten_cwd(str(rec["folder"]), home)
-            if short_f and short_f not in recent_folders:
-                recent_folders.append(short_f)
-        if len(recent_folders) >= 6:
-            break
-    if "~" not in recent_folders:
-        recent_folders.append("~")
+        remote_raw = nm_agents.get(m_id)
+        agents_by_machine[m_id] = build_presets(remote_raw, local_fallback=False) if isinstance(remote_raw, list) else agent_presets
 
     herdr_sort_pref = str(shared_json.get("agents.sort") or "priority")
     if herdr_sort_pref not in ("priority", "grouped"):
@@ -1595,9 +1607,9 @@ def build_fleet_payload(
         "headless": headless_list,
         "finished": finished_items,
         "launch": {
-            "machines": [m["id"] for m in machines_out if m["reachable"]],
+            "machines": reachable_machines,
             "agents": agent_presets,
-            "recent_folders": recent_folders,
+            "agents_by_machine": agents_by_machine,
         },
     }
     return payload, tracker_dirty
@@ -2143,7 +2155,7 @@ def watch_loop(args: argparse.Namespace, home: str, tracker_path: str) -> int:
                     "agents": [],
                     "headless": [],
                     "finished": [],
-                    "launch": {"machines": ["local"], "agents": [], "recent_folders": ["~"]},
+                    "launch": {"machines": ["local"], "agents": [], "agents_by_machine": {}},
                 }
                 last_hash = ""
                 sys.stdout.write(json.dumps(err_payload, separators=(",", ":")) + "\n")
@@ -2227,7 +2239,7 @@ def main() -> int:
                     "agents": [],
                     "headless": [],
                     "finished": [],
-                    "launch": {"machines": ["local"], "agents": [], "recent_folders": ["~"]},
+                    "launch": {"machines": ["local"], "agents": [], "agents_by_machine": {}},
                 },
                 separators=(",", ":"),
             )

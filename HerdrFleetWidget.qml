@@ -11,7 +11,6 @@ import "." as Local
 
 PluginComponent {
     id: root
-    property var popoutService: null
 
     readonly property int barLabelSize: {
         var sz = Theme.barTextSize(barThickness, barConfig ? barConfig.fontScale : undefined, barConfig ? barConfig.maximizeWidgetText : undefined);
@@ -92,7 +91,7 @@ PluginComponent {
             launch: {
                 machines: ["local"],
                 agents: [],
-                recent_folders: ["~"]
+                agents_by_machine: ({})
             }
         })
     }
@@ -1358,6 +1357,17 @@ PluginComponent {
             property string spawnMachine: "local"
             property int spawnAgentIndex: 0
             property string spawnFolder: "~"
+            readonly property string effectiveSpawnMachine: spawnMode === "tab" ? "local" : spawnMachine
+            readonly property var spawnAgentPresets: {
+                var launch = root.fleet.launch || {};
+                var byMachine = launch.agents_by_machine || {};
+                var list = byMachine[effectiveSpawnMachine] || launch.agents || [];
+                return list;
+            }
+            onEffectiveSpawnMachineChanged: {
+                if (spawnAgentIndex >= spawnAgentPresets.length)
+                    spawnAgentIndex = 0;
+            }
 
             onParentPopoutChanged: {
                 if (parentPopout)
@@ -1701,7 +1711,7 @@ PluginComponent {
                             spacing: Theme.spacingXS
 
                             Repeater {
-                                model: (root.fleet.launch && root.fleet.launch.agents) || []
+                                model: popout.spawnAgentPresets
 
                                 delegate: StyledRect {
                                     required property var modelData
@@ -1777,19 +1787,21 @@ PluginComponent {
                                     anchors.fill: parent
                                     cursorShape: Qt.PointingHandCursor
                                     function triggerLaunch() {
-                                        var presets = (root.fleet.launch && root.fleet.launch.agents) || [];
-                                        var chosen = presets.length > popout.spawnAgentIndex ? presets[popout.spawnAgentIndex] : { argv: [] };
-                                        var promptText = taskInput.text.trim();
+                                        var presets = popout.spawnAgentPresets || [];
+                                        var idx = (popout.spawnAgentIndex >= 0 && popout.spawnAgentIndex < presets.length) ? popout.spawnAgentIndex : 0;
+                                        var chosen = presets.length > 0 ? presets[idx] : { argv: [] };
+                                        var argvList = chosen.argv || [];
+                                        var inputText = taskInput.text.trim();
                                         taskInput.text = "";
                                         if (popout.parentPopout)
                                             root.fleetPopout = popout.parentPopout;
                                         root.spawnNew(
                                             popout.spawnMode,
-                                            popout.spawnMode === "tab" ? "local" : popout.spawnMachine,
-                                            chosen.argv || [],
+                                            popout.effectiveSpawnMachine,
+                                            argvList,
                                             popout.spawnFolder,
-                                            "",
-                                            promptText
+                                            argvList.length === 0 ? inputText : "",
+                                            argvList.length > 0 ? inputText : ""
                                         );
                                     }
                                     onClicked: triggerLaunch()
@@ -2864,17 +2876,33 @@ PluginComponent {
 
                                         StyledRect {
                                             id: hlKillBtn
-                                            width: Theme.iconSizeSmall + Theme.spacingXS
-                                            height: width
+                                            readonly property bool confirming: root.confirmKillAddr === hlItem.modelData.address
+                                            height: hlKillRow.implicitHeight + Theme.spacingXXS * 2
+                                            width: confirming ? (hlKillRow.implicitWidth + Theme.spacingS * 2) : (Theme.iconSizeSmall + Theme.spacingXS)
                                             radius: Theme.cornerRadiusXS
-                                            color: "transparent"
+                                            color: confirming ? Theme.withAlpha(Theme.error, 0.24) : "transparent"
                                             anchors.verticalCenter: parent.verticalCenter
 
-                                            DIcon {
+                                            Row {
+                                                id: hlKillRow
                                                 anchors.centerIn: parent
-                                                name: "close"
-                                                size: Theme.iconSizeSmall
-                                                color: Theme.error
+                                                spacing: Theme.spacingXXS
+
+                                                DIcon {
+                                                    name: "close"
+                                                    size: Theme.iconSizeSmall
+                                                    color: Theme.error
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                }
+
+                                                StyledText {
+                                                    visible: hlKillBtn.confirming
+                                                    text: I18n.trFor("duxHerdrFleet", "Confirm kill?")
+                                                    font.pixelSize: Theme.fontSizeSmall
+                                                    font.weight: Font.Bold
+                                                    color: Theme.error
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                }
                                             }
 
                                             MouseArea {
